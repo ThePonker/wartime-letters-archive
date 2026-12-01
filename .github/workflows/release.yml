@@ -1,7 +1,7 @@
 # Every push to main:
 #   1. "Windows checks" runs the automated checks on a real Windows machine.
-#   2. "Build and publish" builds the installer on Windows and, if package.json has a version
-#      that hasn't been released yet, publishes it as a GitHub Release. The installed program
+#   2. "Build and publish" builds the installer on Windows and, if this version has not been
+#      fully released yet (installer + latest.yml), publishes it as a GitHub Release. The installed program
 #      finds that release and updates itself.
 # Pushing without changing the version runs the checks but publishes nothing.
 name: Build and release
@@ -50,7 +50,7 @@ jobs:
       - run: npm ci
       - run: node build.mjs
       - run: node test/unit.mjs
-      - name: Is this a new version?
+      - name: Is this version already fully released?
         id: version
         shell: bash
         env:
@@ -58,15 +58,33 @@ jobs:
         run: |
           V=$(node -p "require('./package.json').version")
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          if gh release view "v$V" > /dev/null 2>&1; then
+          # A release only counts if it carries latest.yml (the file the program reads to find updates).
+          if gh release view "v$V" --json assets -q '.assets[].name' 2>/dev/null | grep -qx 'latest.yml'; then
             echo "new=false" >> "$GITHUB_OUTPUT"
-            echo "Version $V is already released: nothing to publish."
+            echo "Version $V is already released with all its files: nothing to publish."
           else
             echo "new=true" >> "$GITHUB_OUTPUT"
-            echo "Version $V is new: building and publishing it."
+            echo "Version $V is new or unfinished: building and publishing it."
           fi
-      - name: Build the installer and publish the release
+      - name: Build the installer
         if: steps.version.outputs.new == 'true'
+        run: npx electron-builder --win --publish never
+      - name: Publish the release
+        if: steps.version.outputs.new == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: npx electron-builder --win --publish always
+        run: |
+          V=${{ steps.version.outputs.version }}
+          cd release
+          ls -l
+          FILES="Wartime-Letters-Archive-Setup-$V.exe Wartime-Letters-Archive-Setup-$V.exe.blockmap latest.yml"
+          for f in $FILES; do test -s "$f" || { echo "Missing $f"; exit 1; }; done
+          if gh release view "v$V" > /dev/null 2>&1; then
+            # Finish an earlier half-published release: replace any files already on it.
+            gh release upload "v$V" $FILES --clobber
+          else
+            gh release create "v$V" $FILES --title "Wartime Letters Archive $V" --notes "Wartime Letters Archive $V" --target "$GITHUB_SHA" --latest
+          fi
+          echo "Published files:"
+          gh release view "v$V" --json assets -q '.assets[].name'
