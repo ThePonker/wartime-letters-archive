@@ -1,0 +1,92 @@
+{
+  "name": "wartime-letters-archive",
+  "version": "2.2.0",
+  "description": "Transcribe and catalogue family letters from the First and Second World Wars",
+  "main": "electron/main.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && electron .",
+    "test": "node build.mjs && node test/unit.mjs && xvfb-run -a node test/e2e.mjs",
+    "dist": "node build.mjs && EB_NO_WINE=1 electron-builder --win --publish never",
+    "postinstall": "node scripts/patch-builder.cjs",
+    "dist:ci": "node build.mjs && electron-builder --win --publish always"
+  },
+  "keywords": [],
+  "author": "Wartime Letters Archive",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "^1.3.0",
+    "docx": "^9.15.4",
+    "electron": "^45.3.4",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "leaflet": "^1.9.4",
+    "playwright": "^1.63.0",
+    "topojson-client": "^3.1.0",
+    "utif": "^3.1.0",
+    "world-atlas": "^2.0.2"
+  },
+  "productName": "Wartime Letters Archive",
+  "private": true,
+  "build": {
+    "appId": "uk.family.wartimeletters",
+    "productName": "Wartime Letters Archive",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**",
+      "dist/**",
+      "package.json"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "ThePonker",
+        "repo": "wartime-letters-archive",
+        "releaseType": "release"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "signAndEditExecutable": true,
+      "icon": "build/icon.ico",
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Wartime Letters Archive",
+      "artifactName": "Wartime-Letters-Archive-Setup-${version}.exe",
+      "deleteAppDataOnUninstall": false
+    },
+    "electronLanguages": [
+      "en-GB",
+      "en-US"
+    ],
+    "compression": "maximum",
+    "extraResources": [
+      {
+        "from": "docs/User-Guide.pdf",
+        "to": "User-Guide.pdf"
+      }
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ThePonker/wartime-letters-archive.git"
+  }
+}

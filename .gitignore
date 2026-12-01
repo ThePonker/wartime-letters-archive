@@ -1,0 +1,5 @@
+node_modules
+release
+dist
+test/tmp
+test/shots

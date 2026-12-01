@@ -1,0 +1,72 @@
+# Every push to main:
+#   1. "Windows checks" runs the automated checks on a real Windows machine.
+#   2. "Build and publish" builds the installer on Windows and, if package.json has a version
+#      that hasn't been released yet, publishes it as a GitHub Release. The installed program
+#      finds that release and updates itself.
+# Pushing without changing the version runs the checks but publishes nothing.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  checks:
+    name: Windows checks
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install chromium
+      - run: node build.mjs
+      - run: node test/unit.mjs
+      - run: node test/e2e.mjs
+      - name: Keep the screenshots if something failed
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: check-screenshots
+          path: test/shots/
+
+  release:
+    name: Build and publish
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node build.mjs
+      - run: node test/unit.mjs
+      - name: Is this a new version?
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(node -p "require('./package.json').version")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "Version $V is already released: nothing to publish."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "Version $V is new: building and publishing it."
+          fi
+      - name: Build the installer and publish the release
+        if: steps.version.outputs.new == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: npx electron-builder --win --publish always
