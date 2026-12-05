@@ -3,3 +3,5 @@ release
 dist
 test/tmp
 test/shots
+test/jtmp/
+test/jshots/

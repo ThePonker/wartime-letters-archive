@@ -1,6 +1,6 @@
 {
   "name": "wartime-letters-archive",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Transcribe and catalogue family letters from the First and Second World Wars",
   "main": "electron/main.js",
   "scripts": {

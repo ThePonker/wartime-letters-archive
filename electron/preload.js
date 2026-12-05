@@ -9,13 +9,13 @@ async function call(name, ...args) {
 
 const channels = ['app:status', 'app:setup', 'app:setBackupPath', 'app:chooseFolder', 'app:chooseFile', 'app:showFolder', 'app:openExternal', 'app:getApiKey', 'app:setApiKey', 'app:openAnyway', 'app:keepOnDevice', 'app:flushed', 'app:setScansInbox', 'app:openGuide', 'app:checkUpdates', 'app:installUpdate',
   'db:getAll', 'db:batch', 'db:history', 'db:historyEntry', 'db:counts',
-  'files:addPage', 'files:addPhoto', 'files:writeThumb', 'files:tidyLetter', 'files:trash', 'files:check', 'files:saveExport', 'files:saveExportTo', 'files:savePdf', 'files:chooseScans', 'files:markAdded',
+  'files:addPage', 'files:addPhoto', 'files:writeThumb', 'files:tidyLetter', 'files:trash', 'files:check', 'files:saveExport', 'files:saveExportTo', 'files:savePdf', 'files:chooseScans', 'files:markAdded', 'files:inboxScans', 'files:inboxCount', 'files:removeAdded', 'backup:soon',
   'backup:run', 'backup:list', 'backup:restore', 'geo:search'];
 
 const api = {};
 for (const c of channels) api[c] = (...a) => call(c, ...a);
 api.on = (channel, fn) => {
-  if (!['backup:state', 'backup:progress', 'files:problems', 'files:progress', 'app:flush', 'app:update'].includes(channel)) return;
+  if (!['backup:state', 'backup:progress', 'files:problems', 'files:progress', 'app:flush', 'app:update', 'files:inbox'].includes(channel)) return;
   ipcRenderer.on(channel, (_e, payload) => fn(payload));
 };
 

@@ -4,7 +4,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { pathToFileURL } = require('url');
-const { Archive } = require('./archive');
+const { Archive, sha256File } = require('./archive');
 const { backup, restore, listSnapshots } = require('./backup');
 const geo = require('./geocode');
 const od = require('./onedrive');
@@ -91,23 +91,30 @@ function openArchive(dir, { force = false } = {}) {
   if (archive.oneDrive) od.keepOnDevice(archive.dir).catch(() => {});
   cfg.archivePath = archive.dir;
   saveCfg();
-  ensureInbox();
+  watchInbox();
   copyGuide();
   return archive;
 }
 
 // ---------- "Letter scans to add": where new scans wait before they are added ----------
-// Next to the archive folder unless chosen otherwise. Scans added from here are moved into
-// "Already added\<date>" afterwards (never deleted), so it's always clear what is still to do.
+// Next to the archive folder unless chosen otherwise. Once a scan is safely in the archive (the
+// copy there checked against it), the scan here goes to the Recycle Bin, so this folder only
+// ever holds what is still waiting.
 const INBOX_README = `LETTER SCANS TO ADD
 ===================
 
-Save new scans here (from the scanner, or a phone scanning app saving to OneDrive).
+Save new photos or scans of letters here. From a phone, use the OneDrive
+app: open {PHONE_PATH}, and upload
+the photos (ordinary photos, not a "scan" mode or PDF).
 
-In the Wartime Letters Archive program, click "+ Add letters" and then
-"Choose from Letter scans to add". Once scans have been added to the archive,
-the program moves them into the "Already added" folder, sorted by date, so
-this folder only ever shows what is still waiting. Nothing is deleted.
+Do one letter at a time: every side, then the envelope front and back,
+and anything that came with it. No need to rename the files.
+
+The Wartime Letters Archive program notices new scans here and offers to add
+them as a letter. When a letter is added, its scans are moved into the
+archive (renamed with the letter's number), so this folder only ever holds
+what is still waiting. The program checks each copy in the archive before it
+removes a scan from here, and removed scans go to the Recycle Bin.
 `;
 // ---------- The user guide (a PDF shipped with the program) ----------
 const GUIDE_NAME = 'Wartime Letters Archive - User Guide.pdf';
@@ -125,9 +132,34 @@ function copyGuide() {
   } catch { return null; }
 }
 
+function oneDriveRoot() {
+  const r = process.env.OneDrive || process.env.OneDriveConsumer || process.env.OneDriveCommercial;
+  return r && fs.existsSync(r) ? path.resolve(r) : null;
+}
+const imagesIn = dir => { try { return fs.readdirSync(dir).filter(n => SCAN_EXT.test(n)).length; } catch { return 0; } };
 function inboxPath() {
   if (cfg.scansInbox) return cfg.scansInbox;
-  return archive ? path.join(path.dirname(archive.dir), 'Letter scans to add') : null;
+  if (!archive) return null;
+  const beside = path.join(path.dirname(archive.dir), 'Letter scans to add');
+  // Photos uploaded from a phone with the OneDrive app can only arrive in a OneDrive folder.
+  // If the archive isn't in OneDrive but OneDrive is set up, new scans wait there instead
+  // (unless scans are already waiting in the old place, which stays in use).
+  const od1 = oneDriveRoot();
+  if (!archive.oneDrive && od1 && !imagesIn(beside)) {
+    cfg.scansInbox = path.join(od1, 'Wartime Letters', 'Letter scans to add');
+    try { saveCfg(); } catch { /* still used for this session */ }
+    // Tidy away the old, empty folder (only our own note in it) so there aren't two to choose from
+    try { const left = fs.readdirSync(beside); if (left.every(n => n === 'Read me.txt')) fs.rmSync(beside, { recursive: true }); } catch { /* not there */ }
+    return cfg.scansInbox;
+  }
+  return beside;
+}
+// Where the folder is as seen in the OneDrive app on a phone, e.g. "Documents › Wartime Letters › Letter scans to add"
+function inboxPhonePath() {
+  const p = inboxPath(), r = oneDriveRoot();
+  if (!p || !r || !od.isInOneDrive(p)) return null;
+  const rel = path.relative(r, p);
+  return rel && !rel.startsWith('..') ? rel.split(path.sep).join(' › ') : null;
 }
 function ensureInbox() {
   const p = inboxPath();
@@ -135,11 +167,43 @@ function ensureInbox() {
   try {
     fs.mkdirSync(p, { recursive: true });
     const readme = path.join(p, 'Read me.txt');
-    if (!fs.existsSync(readme)) fs.writeFileSync(readme, INBOX_README.replace(/\n/g, '\r\n'));
+    const want = INBOX_README.replace('{PHONE_PATH}', (inboxPhonePath() || 'this folder').replace(/ › /g, ' > ')).replace(/\n/g, '\r\n');
+    // Our own note: refresh it when a new version explains things differently.
+    if (!fs.existsSync(readme) || fs.readFileSync(readme, 'utf8') !== want) fs.writeFileSync(readme, want);
   } catch { /* e.g. a USB stick that isn't plugged in */ }
   return p;
 }
 const insideDir = (child, parent) => { const c = path.resolve(child).toLowerCase(), p = path.resolve(parent).toLowerCase(); return c.startsWith(p + path.sep); };
+const SCAN_EXT = /\.(jpe?g|png|webp|gif|bmp|tiff?|hei[cf])$/i;
+// Scans waiting in "Letter scans to add" (not in its subfolders), oldest first: scanners number
+// and date files in the order the sides were scanned.
+function waitingScans() {
+  const dir = inboxPath();
+  if (!dir || !fs.existsSync(dir)) return [];
+  let names = [];
+  try { names = fs.readdirSync(dir, { withFileTypes: true }).filter(d => d.isFile() && SCAN_EXT.test(d.name) && !d.name.startsWith('~')).map(d => d.name); } catch { return []; }
+  return names.map(n => { const p = path.join(dir, n); let st; try { st = fs.statSync(p); } catch { return null; } return { path: p, name: n, size: st.size, mtime: st.mtimeMs }; })
+    .filter(Boolean).sort((a, b) => a.mtime - b.mtime || a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+// Tell the window when scans arrive or go. OneDrive and scanners write files in pieces, so wait
+// for things to settle before counting.
+let inboxWatcher = null, inboxTimer = null, inboxLast = -1;
+function reportInbox() {
+  clearTimeout(inboxTimer);
+  inboxTimer = setTimeout(() => {
+    const list = waitingScans();
+    if (list.length !== inboxLast) { inboxLast = list.length; send('files:inbox', { count: list.length }); }
+  }, 2500);
+}
+function watchInbox() {
+  try { inboxWatcher?.close(); } catch { /* ignore */ }
+  inboxWatcher = null; inboxLast = -1;
+  const dir = ensureInbox();
+  if (!dir) return;
+  try { inboxWatcher = fs.watch(dir, { persistent: false }, reportInbox); } catch { /* polling below still works */ }
+  reportInbox();
+}
+setInterval(() => { if (archive) reportInbox(); }, 60 * 1000);
 const SCAN_TYPES = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff', heic: 'image/heic', heif: 'image/heif' };
 
 // Keep the lock fresh while the program is open, so another computer can tell it's in use.
@@ -160,6 +224,8 @@ function status() {
     conflicts: archive ? od.findConflicts(archive.dir) : [],
     lockedArchive,
     scansInbox: archive ? inboxPath() : null,
+    inboxPhonePath: archive ? inboxPhonePath() : null,
+    hasOneDrive: !!oneDriveRoot(),
     update: updates.getState(),
     defaults: defaults(),
     test: !!TEST,
@@ -270,7 +336,7 @@ handle('app:openGuide', async () => {
   if (err) throw new Error(err);
   return f;
 });
-handle('app:setScansInbox', p => { cfg.scansInbox = p ? path.resolve(p) : null; saveCfg(); ensureInbox(); return status(); });
+handle('app:setScansInbox', p => { cfg.scansInbox = p ? path.resolve(p) : null; saveCfg(); watchInbox(); return status(); });
 // Choose scans, starting in "Letter scans to add". Returns the files' contents and where they were.
 handle('files:chooseScans', async () => {
   need();
@@ -278,7 +344,60 @@ handle('files:chooseScans', async () => {
   const r = await dialog.showOpenDialog(win, { title: 'Choose the scans to add', defaultPath: inbox ? inbox + path.sep : undefined, properties: ['openFile', 'multiSelections'],
     filters: [{ name: 'Scans and photos', extensions: Object.keys(SCAN_TYPES) }] });
   if (r.canceled) return [];
-  return Promise.all(r.filePaths.map(async p => ({ path: p, name: path.basename(p), type: SCAN_TYPES[path.extname(p).slice(1).toLowerCase()] || '', bytes: await fsp.readFile(p) })));
+  return Promise.all(r.filePaths.map(async p => ({ path: p, name: path.basename(p), type: SCAN_TYPES[path.extname(p).slice(1).toLowerCase()] || '', mtime: fs.statSync(p).mtimeMs, bytes: await fsp.readFile(p) })));
+});
+// Every scan waiting in "Letter scans to add", read in one go (for "add them as a letter").
+handle('files:inboxScans', async () => {
+  need();
+  // A photo still arriving from OneDrive grows for a while: leave out anything empty, just
+  // changed, or still changing, so a half-downloaded photo is never added. It is offered later.
+  const first = waitingScans().slice(0, 60);
+  await new Promise(r => setTimeout(r, TEST ? 300 : 1200));
+  const now = new Map(waitingScans().map(f => [f.path, f]));
+  const ready = first.filter(f => { const g = now.get(f.path); return g && g.size > 0 && g.size === f.size && g.mtime === f.mtime && Date.now() - g.mtime > (TEST ? 500 : 3000); });
+  const files = await Promise.all(ready.map(async f => ({ ...f, type: SCAN_TYPES[path.extname(f.name).slice(1).toLowerCase()] || '', bytes: await fsp.readFile(f.path) })));
+  return { files, arriving: first.length - ready.length };
+});
+handle('files:inboxCount', () => waitingScans().length);
+// The Recycle Bin, or if that isn't possible (some network or OneDrive folders), a
+// "Removed after adding" folder inside "Letter scans to add" so nothing is ever lost.
+async function toRecycleBin(p, inbox) {
+  if (!TEST) { try { await shell.trashItem(p); return; } catch { /* fall back below */ } }
+  const dir = path.join(inbox, 'Removed after adding');
+  await fsp.mkdir(dir, { recursive: true });
+  const ext = path.extname(p), base = path.basename(p, ext);
+  let to = path.join(dir, base + ext);
+  for (let n = 2; fs.existsSync(to); n++) to = path.join(dir, `${base} (${n})${ext}`);
+  await fsp.rename(p, to);
+}
+// Once a letter is saved: take its scans out of "Letter scans to add". Each one is only removed
+// when the archive holds a page whose original has exactly the same fingerprint, and the file
+// here hasn't changed since. Removed scans go to the Recycle Bin. Anything else stays put.
+handle('files:removeAdded', async items => {
+  const a = need();
+  const inbox = inboxPath();
+  let removed = 0, kept = 0;
+  for (const it of items || []) {
+    const p = it && it.path;
+    if (!p || !inbox || !insideDir(p, inbox) || !fs.existsSync(p)) continue;
+    try {
+      const page = a.pageWithSha(it.sha256);
+      const archived = page && page.file && fs.existsSync(a.abs(page.file)) ? await sha256File(a.abs(page.file)) : null;
+      const here = await sha256File(p);
+      if (!archived || archived !== it.sha256 || here !== it.sha256) { kept++; continue; }
+      await toRecycleBin(p, inbox);
+      removed++;
+    } catch { kept++; }
+  }
+  reportInbox();
+  return { removed, kept, waiting: waitingScans().length };
+});
+// Back up soon after new scans are added: until then they are only in one place.
+let backupSoonTimer = null;
+handle('backup:soon', () => {
+  clearTimeout(backupSoonTimer);
+  backupSoonTimer = setTimeout(() => { runBackup('new-scans').catch(() => {}); }, 3 * 60 * 1000);
+  return true;
 });
 // After scans have been added: move the ones that came from "Letter scans to add" into
 // "Already added\<date>". Files from anywhere else are left where they are.

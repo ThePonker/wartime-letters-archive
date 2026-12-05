@@ -3,12 +3,14 @@ import { uid, esc, debounce, parseDate, formatDate, renderImage, blobToDataUrl, 
 import { transcribePage, suggestDetails, testKey, locatePlace, explainTerm, MODELS, DEFAULT_MODEL } from './ai.js';
 import { GLOSSARY, HISTORY_EVENTS, LETTER_TYPES, FSPC_LINES, PLACE_KINDS, ACCURACY, RESEARCH_LINKS } from './reference.js';
 import { lettersToDocx } from './word.js';
+import { HELP } from './help.mjs';
+import { matchPeople, possibleDuplicates, pairKey, isFamilyWord, normName } from './names.mjs';
 import L from 'leaflet';
 import UTIF from 'utif';
 import { feature as topoFeature } from 'topojson-client';
 import worldTopo from 'world-atlas/countries-50m.json';
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const D = window.desktop;
 
 // ---------------------------------------------------------------------------
@@ -31,7 +33,7 @@ const STATUS = {
   ai: { label: 'AI draft, needs checking', short: 'AI draft' },
   checked: { label: 'Checked against the original', short: 'Checked' },
 };
-const SIDES = [['page', 'Page'], ['env-front', 'Envelope front'], ['env-back', 'Envelope back'], ['enclosure', 'Enclosure (photo, cutting…)']];
+const SIDES = [['page', 'A side of the letter'], ['env-front', 'Envelope front'], ['env-back', 'Envelope back'], ['picture', 'Picture side (postcard or card)'], ['enclosure', 'Something enclosed (photo, cutting…)']];
 
 async function loadAll() {
   for (const m of Object.values(MAPS)) m.clear();
@@ -51,7 +53,7 @@ const MAPS = { letters: S.letters, pages: S.pages, people: S.people, places: S.p
 function setSaving(state) {
   const el = document.getElementById('save-state');
   if (!el) return;
-  el.textContent = state === 'saving' ? 'Saving…' : state === 'error' ? 'Not saved!' : 'All changes saved';
+  el.textContent = state === 'saving' ? 'Saving…' : state === 'error' ? 'Not saved!' : '✓ Saved';
   el.className = 'save-state ' + state;
 }
 
@@ -156,6 +158,191 @@ async function resolveName(kind, name) {
   return rec.id;
 }
 
+// ---------- People: telling them apart, and never adding the same person twice ----------
+const newPerson = name => ({ id: uid('p_'), name, aka: '', relationship: '', rank: '', serviceNumber: '', unit: '', lifeDates: '', notes: '', created: Date.now() });
+const personDetails = p => [p.relationship, p.lifeDates, [p.rank, p.unit].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
+const hasNamesake = p => [...S.people.values()].some(q => q.id !== p.id && normName(q.name) === normName(p.name));
+// The name to show, with something to tell namesakes apart ("Thomas Hughes (1888–1961)").
+function personLabel(id) {
+  const p = S.people.get(id);
+  if (!p) return '';
+  if (!hasNamesake(p)) return p.name;
+  const hint = p.lifeDates || p.relationship || [p.rank, p.unit].filter(Boolean).join(', ') || p.aka;
+  return hint ? `${p.name} (${hint})` : p.name;
+}
+function personCount(id) {
+  let n = 0;
+  for (const l of S.letters.values()) if (l.fromId === id || (l.toIds || []).includes(id) || (l.peopleIds || []).includes(id)) n++;
+  return n;
+}
+const lettersWord = n => `${n} letter${n === 1 ? '' : 's'}`;
+function personOption(p, n) {
+  return `<strong>${esc(p.name)}</strong>${p.aka ? ` <span class="muted">(${esc(p.aka)})</span>` : ''}${p.living ? ' <span class="badge">living</span>' : ''}
+    <span class="muted small pk-sub">${esc(personDetails(p) || 'no details yet')} · ${lettersWord(personCount(p.id))}</span>`;
+}
+
+// Choosing a person by typing. Shows who already matches (including "did you mean" for
+// nicknames, initials and slips), warns about family words like "Mother", and only adds a new
+// person when asked to. Stores people by their id, so namesakes are never mixed up.
+function personPicker(container, { ids = [], single = false, placeholder = 'Type a name…', allowNew = true, onChange }) {
+  let list = ids.filter(id => S.people.has(id));
+  const draw = () => {
+    const showInput = !single || !list.length;
+    container.innerHTML = `<div class="chips picker">${list.map((id, i) => `<span class="chip"><a href="#/person/${id}" title="Open their page">${esc(personLabel(id))}</a><button type="button" aria-label="Remove ${esc(personName(id))}" data-i="${i}">×</button></span>`).join('')}
+      ${showInput ? `<span class="pk-wrap"><input type="text" class="pk-input" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" autocomplete="off" role="combobox" aria-expanded="false"><span class="pk-menu" hidden role="listbox"></span></span>` : ''}</div>`;
+    container.querySelectorAll('.chip button').forEach(b => b.addEventListener('click', () => { list.splice(Number(b.dataset.i), 1); onChange([...list]); draw(); container.querySelector('.pk-input')?.focus(); }));
+    const input = container.querySelector('.pk-input');
+    if (!input) return;
+    const menu = container.querySelector('.pk-menu');
+    let items = [], hi = -1;
+    const mark = () => menu.querySelectorAll('.pk-item').forEach(b => { const on = Number(b.dataset.n) === hi; b.classList.toggle('hi', on); if (on) b.scrollIntoView({ block: 'nearest' }); });
+    // The list floats over the page, below the box (or above it, near the bottom of the window),
+    // so a scrolling panel or a dialog never cuts it off.
+    const place = () => floatBelow(menu, input);
+    const render = () => {
+      const q = input.value.trim();
+      items = []; hi = -1;
+      if (!q) { menu.hidden = true; input.setAttribute('aria-expanded', 'false'); return; }
+      const all = [...S.people.values()].filter(p => !list.includes(p.id));
+      const { exact, near } = matchPeople(all, q);
+      const lq = q.toLowerCase(), nq = normName(q);
+      const shown = new Set([...exact, ...near]);
+      const family = isFamilyWord(q);
+      // A family word ("Mother") matches no name, so offer the people most often in the letters.
+      const others = family ? all.filter(p => !shown.has(p)).sort((a, b) => personCount(b.id) - personCount(a.id) || naturalCompare(a.name, b.name)).slice(0, 10)
+        : all.filter(p => !shown.has(p) && [p.name, p.aka || ''].some(x => x.toLowerCase().includes(lq) || (nq && normName(x).includes(nq)))).sort((a, b) => naturalCompare(a.name, b.name)).slice(0, 8);
+      const row = p => { items.push({ id: p.id }); return `<button type="button" class="pk-item" data-n="${items.length - 1}" role="option">${personOption(p)}</button>`; };
+      let html = '';
+      if (family) html += `<span class="pk-note">“${esc(q)}” means different people in different letters. Choose who it is in this letter, or add them by their real name.</span>`;
+      if (exact.length > 1) html += `<span class="pk-note">${exact.length} people are called “${esc(q)}”. Choose the right one.</span>`;
+      html += exact.map(row).join('');
+      if (near.length) html += '<span class="pk-head">Did you mean…</span>' + near.map(row).join('');
+      if (others.length) html += (family ? '<span class="pk-head">People in the letters</span>' : exact.length || near.length ? '<span class="pk-head">Others</span>' : '') + others.map(row).join('');
+      if (allowNew && !family) {
+        items.push({ add: q });
+        html += `<button type="button" class="pk-item pk-add" data-n="${items.length - 1}" role="option">＋ Add “${esc(q)}” as a new person${exact.length ? ' (someone else with this name)' : ''}${!q.includes(' ') ? '<span class="muted small pk-sub">A full name is best, e.g. “Tommy Hughes”, to tell people apart later. A nickname can go in “Also known as”.</span>' : ''}</button>`;
+      }
+      menu.innerHTML = html || '<span class="pk-note">No one in the archive by that name.</span>';
+      menu.hidden = false; input.setAttribute('aria-expanded', 'true');
+      menu._pos = place; place();
+      // Enter picks the obvious choice only: a single exact match, or "add new" when nothing is close.
+      if (exact.length === 1) hi = 0;
+      else if (!exact.length && !near.length && !others.length && allowNew && !family) hi = items.length - 1;
+      else if (!family && !exact.length && !near.length && others.length === 1) hi = 0;
+      mark();
+    };
+    const pick = async n => {
+      const it = items[n];
+      if (!it) return;
+      let id = it.id;
+      if (it.add) { const rec = newPerson(it.add); await save('people', rec); id = rec.id; }
+      list = single ? [id] : [...list, id];
+      onChange([...list]); draw();
+      container.querySelector('.pk-input')?.focus();
+    };
+    input.addEventListener('input', render);
+    input.addEventListener('focus', () => { if (input.value.trim()) render(); });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); if (menu.hidden) render(); hi = Math.min(items.length - 1, hi + 1); mark(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); hi = Math.max(0, hi - 1); mark(); }
+      else if (e.key === 'Enter') { e.preventDefault(); if (hi >= 0) pick(hi); else if (input.value.trim()) { render(); toast('Choose who you mean from the list.', 'info', 3000); } }
+      else if (e.key === 'Escape' && !menu.hidden) { e.stopPropagation(); menu.hidden = true; }
+      else if (e.key === 'Backspace' && !input.value && list.length && !single) { list.pop(); onChange([...list]); draw(); container.querySelector('.pk-input')?.focus(); }
+    });
+    menu.addEventListener('mousedown', e => { e.preventDefault(); const b = e.target.closest('.pk-item'); if (b) pick(Number(b.dataset.n)); });
+    input.addEventListener('blur', () => setTimeout(() => { menu.hidden = true; input.setAttribute('aria-expanded', 'false'); }, 150));
+  };
+  draw();
+}
+
+// Float a suggestion list below its box (or above it, near the bottom of the window).
+function floatBelow(menu, input) {
+  const box = input.closest('.picker, .field') || input;
+  const r = box.getBoundingClientRect(), ri = input.getBoundingClientRect();
+  if (!ri.width) { menu.hidden = true; return; }
+  const below = window.innerHeight - ri.bottom - 10, above = ri.top - 10;
+  const up = below < 240 && above > below;
+  Object.assign(menu.style, { position: 'fixed', left: Math.max(6, r.left) + 'px', minWidth: Math.min(Math.max(r.width, 300), window.innerWidth - 12) + 'px', width: 'max-content', maxWidth: 'min(520px, 94vw)', right: 'auto',
+    top: up ? '' : (ri.bottom + 4) + 'px', bottom: up ? (window.innerHeight - ri.top + 4) + 'px' : '', maxHeight: Math.min(360, up ? above : below) + 'px' });
+  // Keep it inside the window on the right
+  const w = menu.getBoundingClientRect().width;
+  if (w && Math.max(6, r.left) + w > window.innerWidth - 6) menu.style.left = Math.max(6, window.innerWidth - 6 - w) + 'px';
+}
+const movePickerMenus = () => document.querySelectorAll('.pk-menu:not([hidden]), .pf-list:not([hidden])').forEach(m => m._pos?.());
+document.addEventListener('scroll', movePickerMenus, true);
+window.addEventListener('resize', movePickerMenus);
+
+// Turn a name (from the AI, or typed in a box) into a person, asking when it isn't clear:
+// several people with that name, a similar name already listed, or a family word like "Mother".
+// Resolves to a person id, or null if the user leaves it out.
+async function choosePerson(name, { context = '' } = {}) {
+  name = String(name || '').trim();
+  if (!name) return null;
+  const { exact, near } = matchPeople([...S.people.values()], name);
+  const family = isFamilyWord(name);
+  if (exact.length === 1 && !family) return exact[0].id;
+  if (!exact.length && !near.length && !family) { const rec = newPerson(name); await save('people', rec); return rec.id; }
+  return new Promise(resolve => {
+    const opts = [...exact, ...near];
+    const where = context ? ` in ${context}` : '';
+    const heading = family ? `Who is “${name}”${where}?` : exact.length > 1 ? `Which ${name}?` : `Is “${name}” someone already in the archive?`;
+    const intro = family ? `Letters call family members “${name}”, and it means different people in different letters. Choose who it is${where}, or add them by their real name.`
+      : exact.length > 1 ? `${exact.length} people in the archive are called ${name}. Choose the right one${where}.`
+      : 'These people have a similar name (a nickname, an initial or a different spelling). If it is one of them, choose them; otherwise add a new person.';
+    const m = modal(`<h2>${esc(heading)}</h2><p class="muted">${esc(intro)}</p>
+      ${opts.length ? `<div class="pick-list">${opts.map(p => `<button type="button" class="pick-person" data-id="${p.id}">${personOption(p)}</button>`).join('')}</div>` : ''}
+      <div class="field"><span class="label">${opts.length ? 'Or someone else already in the archive' : 'Someone already in the archive'}</span><div id="cp-other"></div></div>
+      <form class="row cp-new" id="cp-new"><label>Or add a new person<input id="cp-name" value="${esc(family ? '' : name)}" placeholder="Their full name, e.g. Mary Hughes"></label><button class="btn">Add</button></form>
+      <div class="modal-actions"><button type="button" class="btn" data-skip>Leave this name out</button></div>`);
+    let done = false;
+    const finish = v => { if (done) return; done = true; m.close(); resolve(v); };
+    m.el.querySelectorAll('.pick-person').forEach(b => b.addEventListener('click', () => finish(b.dataset.id)));
+    personPicker(m.el.querySelector('#cp-other'), { ids: [], single: true, allowNew: false, placeholder: 'Type a name…', onChange: ids => ids[0] && finish(ids[0]) });
+    m.el.querySelector('#cp-new').onsubmit = async e => {
+      e.preventDefault();
+      const n = m.el.querySelector('#cp-name').value.trim();
+      if (!n) return;
+      if (isFamilyWord(n)) { toast('Please use their real name, e.g. “Mary Hughes”, so they can be told apart from others.', 'error', 6000); return; }
+      const rec = newPerson(n); await save('people', rec); finish(rec.id);
+    };
+    m.el.querySelector('[data-skip]').onclick = () => finish(null);
+    const watch = new MutationObserver(() => { if (!document.body.contains(m.el)) { watch.disconnect(); if (!done) { done = true; resolve(null); } } });
+    watch.observe(document.body, { childList: true });
+  });
+}
+
+// Move every letter from one person to another and combine what is known about them.
+async function mergePeople(from, into) {
+  const swap = x => (x === from.id ? into.id : x);
+  const ops = [];
+  for (const l of S.letters.values()) {
+    const before = JSON.stringify([l.fromId, l.toIds, l.peopleIds]);
+    l.fromId = swap(l.fromId);
+    l.toIds = [...new Set((l.toIds || []).map(swap))];
+    l.peopleIds = [...new Set((l.peopleIds || []).map(swap))].filter(x => x !== l.fromId);
+    if (JSON.stringify([l.fromId, l.toIds, l.peopleIds]) !== before) ops.push({ store: 'letters', value: l });
+  }
+  const akas = [...(into.aka || '').split(','), ...(from.name !== into.name ? [from.name] : []), ...(from.aka || '').split(',')].map(s => s.trim()).filter(Boolean);
+  into.aka = [...new Set(akas)].join(', ');
+  for (const k of ['relationship', 'rank', 'serviceNumber', 'unit', 'lifeDates']) if (!into[k] && from[k]) into[k] = from[k];
+  if (from.living) into.living = true;
+  if (from.notes) into.notes = [into.notes, from.notes].filter(Boolean).join('\n\n');
+  if ((from.addresses || []).length) into.addresses = [...(into.addresses || []), ...from.addresses];
+  if ((from.todo || []).length) into.todo = [...(into.todo || []), ...from.todo];
+  if (from.photoFile && !into.photoFile) { into.photoFile = from.photoFile; into.photoSha256 = from.photoSha256; into.photoSize = from.photoSize; }
+  ops.push({ store: 'people', value: into }, { store: 'people', deleteId: from.id });
+  await saveMany(ops);
+}
+
+// A person with only a name: nothing would be lost by removing them.
+const onlyAName = p => !['aka', 'relationship', 'rank', 'serviceNumber', 'unit', 'lifeDates', 'notes'].some(k => String(p[k] || '').trim()) && !(p.addresses || []).length && !(p.todo || []).length && !p.photoFile;
+
+// Living people: their own details stay out of everything shared (exports, booklets, Word).
+const isLiving = id => !!S.people.get(id)?.living;
+const LIVING_ADDR = '[address left out: a living person]';
+const shareFromAddress = l => (isLiving(l.fromId) && l.fromAddress ? LIVING_ADDR : l.fromAddress);
+const shareToAddress = l => ((l.toIds || []).some(isLiving) && l.toAddress ? LIVING_ADDR : l.toAddress);
+
 function lettersForPerson(id) {
   const wrote = [], received = [], mentioned = [];
   for (const l of sortedLetters()) {
@@ -207,28 +394,63 @@ function toast(msg, kind = 'info', ms = 4000) {
   const el = document.createElement('div');
   el.className = 'toast ' + kind;
   el.textContent = msg;
+  el.title = 'Click to close';
+  el.onclick = () => el.remove();
   box.appendChild(el);
   setTimeout(() => el.classList.add('show'), 10);
   setTimeout(() => { el.classList.remove('show'); setTimeout(() => el.remove(), 300); }, ms);
 }
 
-function modal(html, { wide = false } = {}) {
+function modal(html, { wide = false, onClose = null } = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'modal-backdrop';
   wrap.innerHTML = `<div class="modal ${wide ? 'wide' : ''}" role="dialog" aria-modal="true">${html}</div>`;
   document.body.appendChild(wrap);
-  const close = () => wrap.remove();
+  let open = true;
+  const close = () => { if (!open) return; open = false; wrap.remove(); document.removeEventListener('keydown', onKey); onClose?.(); };
+  // Escape closes only the window on top, not every window open behind it
+  function onKey(e) { if (e.key === 'Escape' && [...document.querySelectorAll('.modal-backdrop')].pop() === wrap) close(); }
   wrap.addEventListener('click', e => { if (e.target === wrap || e.target.closest('[data-close]')) close(); });
-  document.addEventListener('keydown', function onKey(e) { if (e.key === 'Escape') { close(); document.removeEventListener('keydown', onKey); } });
+  document.addEventListener('keydown', onKey);
   return { el: wrap.querySelector('.modal'), close };
 }
 
-function confirmBox(message, { ok = 'Yes', danger = false } = {}) {
+// The little "i" beside a box: click for a short explanation.
+const infoBtn = key => (HELP[key] ? `<button type="button" class="info-btn" tabindex="-1" data-info="${key}" aria-label="What is “${esc(HELP[key][0])}”?">i</button>` : '');
+function showInfo(btn) {
+  document.querySelector('.info-pop')?.remove();
+  const [title, text] = HELP[btn.dataset.info] || [];
+  if (!title) return;
+  const pop = document.createElement('div');
+  pop.className = 'info-pop';
+  pop.setAttribute('role', 'dialog');
+  pop.innerHTML = `<strong>${esc(title)}</strong><p>${esc(text)}</p><button type="button" class="btn small">OK</button>`;
+  document.body.appendChild(pop);
+  const r = btn.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+  pop.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left - 12)) + 'px';
+  pop.style.top = (r.bottom + h + 12 < window.innerHeight ? r.bottom + 6 : Math.max(8, r.top - h - 6)) + 'px';
+  const close = () => { pop.remove(); document.removeEventListener('mousedown', away, true); document.removeEventListener('keydown', esc1, true); };
+  const away = e => { if (!pop.contains(e.target) && !e.target.closest('.info-btn')) close(); };
+  const esc1 = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); btn.focus(); } };
+  pop.querySelector('button').onclick = () => { close(); btn.focus(); };
+  document.addEventListener('mousedown', away, true);
+  document.addEventListener('keydown', esc1, true);
+  pop.querySelector('button').focus();
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('.info-btn');
+  if (!b) return;
+  e.preventDefault(); e.stopPropagation();
+  if (document.querySelector('.info-pop')) { document.querySelector('.info-pop').remove(); }
+  showInfo(b);
+}, true);
+
+function confirmBox(message, { ok = 'Yes', cancel = 'Cancel', danger = false } = {}) {
   return new Promise(resolve => {
     const m = modal(`<p class="confirm-msg">${esc(message)}</p>
-      <div class="modal-actions"><button class="btn" data-no>Cancel</button><button class="btn ${danger ? 'danger' : 'primary'}" data-yes>${esc(ok)}</button></div>`);
-    m.el.querySelector('[data-yes]').onclick = () => { m.close(); resolve(true); };
-    m.el.querySelector('[data-no]').onclick = () => { m.close(); resolve(false); };
+      <div class="modal-actions"><button class="btn" data-no>${esc(cancel)}</button><button class="btn ${danger ? 'danger' : 'primary'}" data-yes>${esc(ok)}</button></div>`, { onClose: () => resolve(false) });
+    m.el.querySelector('[data-yes]').onclick = () => { resolve(true); m.close(); };
+    m.el.querySelector('[data-no]').onclick = () => { resolve(false); m.close(); };
   });
 }
 
@@ -378,11 +600,14 @@ function shell() {
     <header class="topbar no-print">
       <a href="#/letters" class="brand"><span class="brand-mark">✉</span> Wartime Letters Archive</a>
       <nav>${NAV.map(([k, t]) => `<a href="#/${k}" data-nav="${k}">${t}</a>`).join('')}</nav>
-      <span id="bk-chip"></span>
-      <span id="save-state" class="save-state saved">All changes saved</span>
+      <span class="tb-right"><span id="ai-chip"></span><span id="inbox-chip"></span><span id="bk-chip"></span>
+      <span id="save-state" class="save-state saved" title="Everything is saved as you go">✓ Saved</span></span>
     </header>
     <main id="main"></main>
     <div id="toasts" class="no-print"></div>`;
+  // Let the letter page fit the window below the top bar, however tall the bar is
+  const bar = document.querySelector('.topbar');
+  if (bar && window.ResizeObserver) new ResizeObserver(() => document.documentElement.style.setProperty('--topbar-h', bar.offsetHeight + 'px')).observe(bar);
 }
 
 let cleanup = null;
@@ -434,7 +659,8 @@ function backupBanner() {
   if (!S.letters.size) return out.join('');
   if (!st.backupPath) out.push(`<div class="banner warn no-print">No backup folder is set, so nothing is being backed up. <a href="#/export">Choose a backup folder</a>.</div>`);
   else if (st.lastBackupError) out.push(`<div class="banner warn no-print">The last backup did not work: ${esc(st.lastBackupError)} <a href="#/export">Check the backup settings</a>.</div>`);
-  else if (!st.lastBackup || Date.now() - st.lastBackup > 3 * 86400000) out.push(`<div class="banner warn no-print">The last backup was ${whenText(st.lastBackup)}. <a href="#/export">Back up now</a>.</div>`);
+  else if (!st.lastBackup) out.push(`<div class="banner info no-print">No backup has been made yet. One is made a few minutes after a letter is added, and every day after that. <a href="#/export">Back up now</a>.</div>`);
+  else if (Date.now() - st.lastBackup > 3 * 86400000) out.push(`<div class="banner warn no-print">The last backup was ${whenText(st.lastBackup)}. <a href="#/export">Back up now</a>.</div>`);
   return out.join('');
 }
 
@@ -442,9 +668,24 @@ function backupChip() {
   const st = S.status;
   if (st.backupRunning) return '<span class="bk-chip running">Backing up…</span>';
   if (!st.backupPath) return '<a href="#/export" class="bk-chip warn">No backup folder</a>';
-  const stale = !st.lastBackup || Date.now() - st.lastBackup > 3 * 86400000 || st.lastBackupError;
-  return `<a href="#/export" class="bk-chip ${stale ? 'warn' : ''}" title="Backups go to ${esc(st.backupPath)}">Backed up ${whenText(st.lastBackup)}</a>`;
+  const stale = (st.lastBackup && Date.now() - st.lastBackup > 3 * 86400000) || st.lastBackupError;
+  return `<a href="#/export" class="bk-chip ${stale ? 'warn' : ''}" title="Backups go to ${esc(st.backupPath)}">${st.lastBackup ? `Backed up ${whenText(st.lastBackup)}` : 'Not backed up yet'}</a>`;
 }
+// New scans waiting in "Letter scans to add".
+function inboxNote() {
+  const n = S.inboxCount || 0;
+  if (!n) return '';
+  return `<div class="banner info inbox-banner no-print"><span><strong>${n} new scan${n === 1 ? '' : 's'}</strong> waiting in “Letter scans to add”.</span>
+    <button type="button" class="btn primary small" data-inbox-add>Add ${n === 1 ? 'it' : 'them'} as a letter</button></div>`;
+}
+function drawInboxChip() {
+  const el = document.getElementById('inbox-chip');
+  if (!el) return;
+  const n = S.inboxCount || 0;
+  el.innerHTML = n ? `<button type="button" class="bk-chip inbox" data-inbox-add title="Scans waiting in “Letter scans to add”">${n} new scan${n === 1 ? '' : 's'}</button>` : '';
+}
+document.addEventListener('click', e => { const x = e.target.closest('a[data-ext]'); if (x) { e.preventDefault(); D['app:openExternal'](x.dataset.ext); } });
+document.addEventListener('click', e => { if (e.target.closest('[data-inbox-add]')) { e.preventDefault(); openImport(null, { fromInbox: true }); } });
 function drawBackupChip() { const el = document.getElementById('bk-chip'); if (el) el.innerHTML = backupChip(); }
 
 function snippet(text, q) {
@@ -489,14 +730,15 @@ function viewLetters(main) {
 
   main.innerHTML = `
     ${backupBanner()}
+    ${inboxNote()}
     <div class="page-head">
       <h1>Letters <span class="count">${S.letters.size}</span></h1>
-      <button class="btn primary big" id="add-letters">+ Add letters</button>
+      <span class="row">${S.letters.size ? '<button class="btn" id="batch-ai" title="AI drafts for every scan not started yet, in the letters shown">✨ AI drafts…</button>' : ''}<button class="btn primary big" id="add-letters">+ Add a letter</button></span>
     </div>
     ${S.letters.size ? `
     <div class="filters">
       <input type="search" id="f-q" placeholder="Search words in letters, names, places…" value="${esc(listState.q)}" aria-label="Search">
-      <select id="f-person" aria-label="Person"><option value="">Anyone</option>${people.map(p => opt(p.id, p.name, listState.person)).join('')}</select>
+      <select id="f-person" aria-label="Person"><option value="">Anyone</option>${people.map(p => opt(p.id, personLabel(p.id), listState.person)).join('')}</select>
       <select id="f-place" aria-label="Place"><option value="">Any place</option>${places.map(p => opt(p.id, p.name, listState.place)).join('')}</select>
       <select id="f-year" aria-label="Year"><option value="">Any year</option>${years.map(y => opt(y, y, listState.year)).join('')}</select>
       <select id="f-tag" aria-label="Tag"><option value="">Any tag</option>${tags.map(t => opt(t, t, listState.tag)).join('')}</select>
@@ -509,14 +751,15 @@ function viewLetters(main) {
       <h2>Welcome</h2>
       <p>This is where your letters will live. To get started:</p>
       <ol>
-        <li>Photograph or scan each page of a letter (and the envelope, if there is one).</li>
-        <li>Click <strong>Add letters</strong> and choose the photos.</li>
-        <li>Open a letter and type what it says, or let the AI read it for you.</li>
+        <li>Photograph one letter: every side, then the envelope front and back. Put the photos in <em>Letter scans to add</em> (from a phone, with the OneDrive app). The program notices them.</li>
+        <li>Click <strong>Add them as a letter</strong> (or <strong>+ Add a letter</strong>), say what each photo shows, and add it. Then the next letter.</li>
+        <li>Transcribe them whenever you like: type what each side says, or let the AI make a first draft for you to check.</li>
       </ol>
       <p>Everything is kept in your archive folder on this computer, and backed up automatically to your backup folder.</p>
     </div>`}`;
 
   main.querySelector('#add-letters').onclick = () => openImport();
+  main.querySelector('#batch-ai')?.addEventListener('click', () => openBatchAi(filterLetters()));
   if (!S.letters.size) return;
 
   const results = main.querySelector('#results');
@@ -548,128 +791,230 @@ function viewLetters(main) {
 // ---------------------------------------------------------------------------
 // Importing scans
 // ---------------------------------------------------------------------------
-// How to scan, shown when adding letters and in Help.
-const SCAN_TIPS = `
+// How to photograph or scan a letter, shown when adding letters and in Help.
+const scanTips = () => `
+  <h4 class="tips-head">With a phone (the usual way)</h4>
   <ul class="scan-tips">
-    <li><strong>Scanner:</strong> 400 dpi (ppi), in <strong>colour</strong>, even for pencil or faded ink. Save as <strong>TIFF</strong> if the scanner offers it, otherwise the best-quality JPEG.</li>
-    <li><strong>Phone:</strong> use a scanning app (for example the document scanner built into the phone's Notes or Files app), in daylight, without flash, with the page lying flat.</li>
-    <li><strong>Don't crop.</strong> Scan the whole sheet with a little background around it: writing in the margins and along the edges matters.</li>
-    <li><strong>Every side:</strong> each page, both sides of the envelope, and anything written on the back. Enclosures (photos, cuttings) too.</li>
-    <li><strong>Save them in “Letter scans to add”</strong> (next to the archive folder; Settings shows where), then use <em>Add letters › Choose from “Letter scans to add”</em>.</li>
-    <li><strong>One picture per side</strong>, named so they group together, e.g. <code>Letter12-1.jpg</code>, <code>Letter12-2.jpg</code>, <code>Letter12-envelope.jpg</code>.</li>
-    <li>Don't flatten folds by force, or remove pins and stamps. Put the originals back in their order once scanned.</li>
+    <li><strong>Light:</strong> daylight near a window, but not in direct sun. <strong>No flash.</strong> Two lamps, one each side, also work. Turn the page if a shadow falls across it.</li>
+    <li><strong>Straight above:</strong> hold the phone directly over the page and level with it, so the page doesn't look wider at one end. A phone stand, or the phone resting on a pile of books, makes this easy and keeps every photo the same.</li>
+    <li><strong>Main camera, 1×:</strong> not the wide-angle lens, and don't zoom. Tap the page to focus before taking the photo.</li>
+    <li><strong>Plain dark background</strong> (a cloth or a sheet of card), with a little of it showing all round the page. <strong>Don't crop</strong>: writing in the margins and along the edges matters.</li>
+    <li><strong>Ordinary photos, not a “scan” mode:</strong> document-scan modes crop tightly, turn pages black and white and save PDFs. The program needs ordinary photos (JPEG).</li>
+    <li><strong>Check each photo</strong> before moving on: zoom in to see the writing is sharp.</li>
+    <li><strong>Straight to the program:</strong> ${S.status?.inboxPhonePath ? `in the OneDrive app on the phone, open <em>${esc(S.status.inboxPhonePath)}</em> and upload the photos there. They reach this computer within a minute or so, and the program notices them.` : `“Letter scans to add” isn't in OneDrive on this computer, so photos can't be sent to it from a phone. Copy them across with a cable, or choose a folder in OneDrive for it in Settings.`}</li>
+    <li>On some Samsung phones, check <em>Camera › Settings › Picture formats</em> and leave “High efficiency pictures” off, so photos save as JPEG.</li>
+  </ul>
+  <h4 class="tips-head">With a scanner (best for very faint, fragile or special letters)</h4>
+  <ul class="scan-tips">
+    <li>400 dpi, in <strong>colour</strong>, even for pencil or faded ink. Save as <strong>TIFF</strong> if the scanner offers it, otherwise the best-quality JPEG.</li>
+  </ul>
+  <h4 class="tips-head">Either way</h4>
+  <ul class="scan-tips">
+    <li><strong>One letter at a time:</strong> every side in order, then the envelope front and back, and anything enclosed (photos, cuttings). Save them in <strong>“Letter scans to add”</strong>; the program notices them and offers to add them as a letter.</li>
+    <li><strong>No need to rename files.</strong> You say what each picture shows when you add the letter, and the program names them after the letter's number.</li>
+    <li>Don't flatten folds by force, or remove pins and stamps. Put the originals back in their order afterwards.</li>
   </ul>`;
 
 const ACCEPT = 'image/jpeg,image/png,image/webp,image/gif,image/bmp,image/tiff,.jpg,.jpeg,.png,.webp,.tif,.tiff,.heic,.heif';
 
-function groupByName(files) {
-  const groups = new Map();
-  for (const f of files) {
-    const base = f.name.replace(/\.[^.]+$/, '');
-    const m = base.match(/^(.+?)[\s_\-.]+(?:p|pg|page)?\s*(\d{1,3})$/i);
-    const key = m ? m[1].trim() : base;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(f);
-  }
-  return [...groups.values()];
+async function sha256Hex(blob) {
+  const h = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+  return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
+const fileSize = n => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+const isHeic = f => /heic|heif/i.test(f.type) || /\.hei[cf]$/i.test(f.name);
+// A first guess at what a scan shows, from its file name (most scanners give plain numbers).
+const guessSide = name => (/env|envelope|cover/i.test(name) ? (/back|rear|reverse|verso/i.test(name) ? 'env-back' : 'env-front') : /enclos|photo|cutting/i.test(name) ? 'enclosure' : 'page');
 
-function openImport(targetLetter = null) {
-  let files = [];
-  const origin = new Map(); // File -> where it is on disk, for filing away scans from "Letter scans to add"
+// Adding a letter: one letter at a time. Each scan is labelled (side, envelope, picture,
+// enclosure) and put in order; scans already in the archive are pointed out; scans from
+// "Letter scans to add" are taken out of that folder once their archive copies are checked.
+function openImport(targetLetter = null, { fromInbox = false } = {}) {
   const inbox = S.status.scansInbox;
-  let mode = targetLetter ? 'add' : 'one';
+  document.querySelectorAll('#toasts .toast').forEach(t => t.remove()); // e.g. "4 new scans…", now being dealt with
+  let scans = []; // { file, path, side, sha, url }
+  let arriving = 0; // photos in "Letter scans to add" still downloading from OneDrive
+  let kind = 'Letter';
   const m = modal(`
-    <h2>${targetLetter ? `Add pages to ${esc(targetLetter.ref)}` : 'Add letters'}</h2>
-    <label class="dropzone" id="drop">
-      <input type="file" id="file" accept="${ACCEPT}" multiple hidden>
-      <strong>Click to choose photos or scans</strong><br><span class="muted">or drag them here. TIFF, JPEG and PNG all work.</span>
-    </label>
-    ${inbox ? `<div class="row wrap inbox-row"><button type="button" class="btn primary" id="from-inbox">Choose from “Letter scans to add”</button>
-      <span class="muted small">Scans added from that folder are then moved into its <em>Already added</em> folder, so it only shows what's still waiting.</span></div>` : ''}
-    <details class="sub"><summary>How to scan letters well</summary>${SCAN_TIPS}</details>
-    <div id="file-list"></div>
-    ${targetLetter ? '' : `
-    <fieldset class="modes"><legend>How are these photos grouped?</legend>
-      <label><input type="radio" name="mode" value="one" checked> They are all pages of <strong>one letter</strong></label>
-      <label><input type="radio" name="mode" value="each"> Each photo is a <strong>separate letter</strong></label>
-      <label><input type="radio" name="mode" value="name"> <strong>Group by file name</strong>, e.g. <code>Letter12-1.jpg</code>, <code>Letter12-2.jpg</code> become one letter</label>
-    </fieldset>`}
+    <h2>${targetLetter ? `Add scans to ${esc(targetLetter.ref)}` : 'Add a letter'} ${infoBtn('addLetter')}</h2>
+    <p class="muted small">${targetLetter ? 'More sides, an envelope or something enclosed, for this letter.' : 'One letter at a time: every side, the envelope and anything that came with it.'}</p>
+    <div class="ad-pick">
+      <label class="dropzone" id="drop">
+        <input type="file" id="file" accept="${ACCEPT}" multiple hidden>
+        <strong>Click to choose ${targetLetter ? 'photos or scans' : 'this letter’s photos or scans'}</strong><br><span class="muted">or drag them here. Any file names; TIFF, JPEG and PNG all work.</span>
+      </label>
+      ${inbox ? `<div class="ad-inbox"><button type="button" class="btn primary" id="from-inbox">Use the scans waiting in “Letter scans to add”</button>
+        <button type="button" class="btn link" id="choose-inbox">Choose which ones…</button><span class="muted small" id="inbox-n"></span></div>` : ''}
+    </div>
+    <div id="ad-list"></div>
+    <details class="sub"><summary>How to photograph or scan a letter well</summary>${scanTips()}</details>
     <p id="plan" class="muted"></p>
-    <div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="go" disabled>Import</button></div>`);
+    <div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="go" disabled>Add</button></div>`, { wide: true });
   const el = m.el;
   const input = el.querySelector('#file');
-  const groups = () => mode === 'each' ? files.map(f => [f]) : mode === 'name' ? groupByName(files) : [files];
-  const refresh = () => {
-    const unsupported = files.filter(f => /heic|heif/i.test(f.type) || /\.hei[cf]$/i.test(f.name));
-    el.querySelector('#file-list').innerHTML = files.length ? `<ul class="file-list">${files.map(f => `<li>${esc(f.name)} <span class="muted">${Math.round(f.size / 1024)} KB</span></li>`).join('')}</ul>` : '';
-    const g = groups();
-    el.querySelector('#plan').innerHTML = unsupported.length
-      ? `<span class="error">${unsupported.length} photo(s) are in Apple's HEIC format, which this browser can't open. On the iPhone, choose Settings › Camera › Formats › Most Compatible, or export them as JPEG.</span>`
-      : !files.length ? '' : targetLetter ? `${files.length} page(s) will be added.` : `This will create <strong>${g.length} letter${g.length === 1 ? '' : 's'}</strong> from ${files.length} photo${files.length === 1 ? '' : 's'}.`;
-    el.querySelector('#go').disabled = !files.length || unsupported.length > 0;
+  const ref = targetLetter ? targetLetter.ref : nextRef();
+  const known = new Map();
+  for (const p of S.pages.values()) if (p.sha256) known.set(p.sha256, p);
+  const scanName = (list, i) => {
+    const s0 = list[i];
+    if (s0.side === 'page') return `Side ${list.slice(0, i + 1).filter(x => x.side === 'page').length + (targetLetter ? pagesOf(targetLetter).filter(p => (p.side || 'page') === 'page').length : 0)}`;
+    return SIDES.find(x => x[0] === s0.side)[1].replace(/ \(.*\)$/, '');
   };
-  const addFiles = list => {
+  const dupOf = (sc, i) => {
+    const page = sc.sha && known.get(sc.sha);
+    if (page) { const l = S.letters.get(page.letterId); return `This scan is already in the archive: ${l ? `${esc(l.ref)}, ${esc(sideLabel(page, 0))}` : 'in another letter'}.`; }
+    const twin = scans.findIndex((x, j) => j < i && x.sha && x.sha === sc.sha);
+    return twin >= 0 ? `This is the same file as ${esc(scans[twin].file.name)} above.` : '';
+  };
+  const summary = () => {
+    const c = k => scans.filter(x => x.side === k).length;
+    const parts = [];
+    if (c('page')) parts.push(`${c('page')} side${c('page') === 1 ? '' : 's'}`);
+    if (c('env-front') || c('env-back')) parts.push('envelope');
+    if (c('picture')) parts.push('picture side');
+    if (c('enclosure')) parts.push(`${c('enclosure')} enclosed`);
+    return parts.join(' + ');
+  };
+  const draw = () => {
+    const box = el.querySelector('#ad-list');
+    const bad = scans.filter(x => isHeic(x.file));
+    box.innerHTML = !scans.length ? '' : `
+      <div class="ad-head">
+        ${targetLetter ? '' : `<label class="ad-kind">What is it? <select id="ad-kind">${LETTER_TYPES.map(t => `<option ${t === kind ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`}
+        <span class="muted small">Say what each one shows, and put them in order with the arrows. Click a picture to see it larger. ${infoBtn('scanLabels')}</span>
+      </div>
+      ${!targetLetter && scans.length > 4 ? '<p class="small ad-hint">Photographed more than one letter? Leave out (✕) the pictures of the other letters: they stay in “Letter scans to add”, ready for the next one.</p>' : ''}
+      <ol class="ad-scans">${scans.map((sc, i) => { const dup = dupOf(sc, i); return `<li class="ad-row ${dup ? 'dup' : ''}" data-i="${i}">
+        ${sc.url ? `<button type="button" class="ad-thumb" data-big="${i}" title="Show it larger"><img src="${sc.url}" alt="${esc(sc.file.name)}"></button>` : `<span class="ad-thumb"><span class="muted small">${esc((sc.file.name.split('.').pop() || '').toUpperCase())}</span></span>`}
+        <strong class="ad-name">${esc(scanName(scans, i))}</strong>
+        <select data-side="${i}" aria-label="What ${esc(sc.file.name)} shows">${SIDES.map(([k, t]) => `<option value="${k}" ${k === sc.side ? 'selected' : ''}>${t}</option>`).join('')}</select>
+        <span class="ad-file muted small">${esc(sc.file.name)} · ${fileSize(sc.file.size)}</span>
+        <span class="ad-btns"><button type="button" class="btn small" data-up="${i}" aria-label="Move up" ${i ? '' : 'disabled'}>↑</button><button type="button" class="btn small" data-down="${i}" aria-label="Move down" ${i < scans.length - 1 ? '' : 'disabled'}>↓</button><button type="button" class="btn small" data-drop="${i}" aria-label="Leave this scan out">✕</button></span>
+        ${dup ? `<span class="ad-dup">${dup} <button type="button" class="btn small" data-drop="${i}">Leave it out</button></span>` : ''}
+      </li>`; }).join('')}</ol>
+      <div class="row wrap">${scans.length >= 3 && !scans.some(x => x.side.startsWith('env')) ? '<button type="button" class="btn small" id="ad-env">The last two are the envelope (front, back)</button>' : ''}
+        <label class="btn small"><input type="file" id="file2" accept="${ACCEPT}" multiple hidden>+ Add another scan</label>
+        ${arriving && inbox ? `<button type="button" class="btn small primary" id="ad-arriving">Add the ${arriving} photo${arriving === 1 ? '' : 's'} still arriving</button><span class="muted small">They were still downloading from OneDrive.</span>` : ''}</div>`;
+    el.querySelector('#plan').innerHTML = bad.length
+      ? `<span class="error">${bad.length} photo(s) are in the HEIC (“high efficiency”) format, which can't be opened here. Leave them out (✕) and take them again as ordinary photos: on a Samsung phone, open the Camera, tap the cog › Advanced picture options and switch off “High efficiency pictures”. (On an iPhone: Settings › Camera › Formats › Most Compatible.)</span>`
+      : !scans.length ? '' : targetLetter ? `${scans.length} scan${scans.length === 1 ? '' : 's'} will be added to ${esc(ref)} and named after it.`
+      : `This makes <strong>${esc(ref)}</strong>: ${esc(summary())}. The scans are named after it${scans.some(x => x.path) ? ', and moved out of “Letter scans to add” once they are safely in the archive' : ''}.`;
+    el.querySelector('.ad-pick').hidden = scans.length > 0; // "+ Add another scan" takes over
+    const go = el.querySelector('#go');
+    go.disabled = !scans.length || bad.length > 0;
+    go.textContent = targetLetter ? 'Add to ' + ref : 'Add ' + ref;
+    box.querySelector('#ad-kind')?.addEventListener('change', e => { kind = e.target.value; });
+    box.querySelectorAll('[data-side]').forEach(sel => sel.addEventListener('change', () => { scans[Number(sel.dataset.side)].side = sel.value; draw(); }));
+    const move = (i, d) => { const j = i + d; if (j < 0 || j >= scans.length) return; [scans[i], scans[j]] = [scans[j], scans[i]]; draw(); };
+    box.querySelectorAll('[data-up]').forEach(b => b.onclick = () => move(Number(b.dataset.up), -1));
+    box.querySelectorAll('[data-down]').forEach(b => b.onclick = () => move(Number(b.dataset.down), 1));
+    box.querySelectorAll('[data-drop]').forEach(b => b.onclick = () => { const [gone] = scans.splice(Number(b.dataset.drop), 1); if (gone?.url) URL.revokeObjectURL(gone.url); draw(); });
+    box.querySelectorAll('[data-big]').forEach(b => b.onclick = () => {
+      const k = Number(b.dataset.big), sc = scans[k];
+      const big = document.createElement('div');
+      big.className = 'ad-big';
+      big.innerHTML = `<figure><img src="${sc.url}" alt="${esc(sc.file.name)}"><figcaption>${esc(scanName(scans, k))} · ${esc(sc.file.name)} <button type="button" class="btn small">Close</button></figcaption></figure>`;
+      const onKey = e => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+      const close = () => { big.remove(); document.removeEventListener('keydown', onKey, true); };
+      big.addEventListener('click', close);
+      document.addEventListener('keydown', onKey, true);
+      document.body.appendChild(big);
+    });
+    box.querySelector('#ad-env')?.addEventListener('click', () => { scans[scans.length - 2].side = 'env-front'; scans[scans.length - 1].side = 'env-back'; draw(); });
+    box.querySelector('#file2')?.addEventListener('change', e => addFiles([...e.target.files]));
+    box.querySelector('#ad-arriving')?.addEventListener('click', () => useInbox());
+  };
+  // files: File objects (with .path for scans from disk). Order: as scanned (oldest first).
+  const addFiles = async (list, paths = new Map()) => {
     const ok = [...list].filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|webp|tiff?|hei[cf]|bmp|gif)$/i.test(f.name));
-    for (const f of ok) if (!origin.has(f)) { const p = D.pathForFile?.(f); if (p) origin.set(f, p); }
-    files = files.concat(ok);
-    files.sort((a, b) => naturalCompare(a.name, b.name));
-    refresh();
+    ok.sort((a, b) => (a.lastModified || 0) - (b.lastModified || 0) || naturalCompare(a.name, b.name));
+    for (const f of ok) {
+      const path = paths.get(f) || D.pathForFile?.(f) || '';
+      if (path && scans.some(x => x.path === path)) continue;
+      const showable = /^image\/(jpeg|png|webp|gif)$/.test(f.type);
+      scans.push({ file: f, path, side: guessSide(f.name), sha: '', url: showable ? URL.createObjectURL(f) : '' });
+    }
+    draw();
+    for (const sc of scans) if (!sc.sha) { sc.sha = await sha256Hex(sc.file).catch(() => ''); }
+    draw();
   };
-  input.addEventListener('change', () => addFiles(input.files));
-  el.querySelector('#from-inbox')?.addEventListener('click', async () => {
+  const fromDisk = got => { const paths = new Map(); const files = got.map(g => { const f = new File([g.bytes], g.name, { type: g.type, lastModified: g.mtime || 0 }); paths.set(f, g.path); return f; }); return addFiles(files, paths); };
+  input.addEventListener('change', () => addFiles([...input.files]));
+  const useInbox = async () => {
     try {
-      const got = await D['files:chooseScans']();
-      const list = got.map(g => { const f = new File([g.bytes], g.name, { type: g.type }); origin.set(f, g.path); return f; });
-      addFiles(list);
+      const res = await D['files:inboxScans']();
+      const have = new Set(scans.map(x => x.path).filter(Boolean));
+      const got = (Array.isArray(res) ? res : res.files).filter(g => !have.has(g.path));
+      arriving = Array.isArray(res) ? 0 : res.arriving;
+      if (!got.length) {
+        if (arriving) { toast(`${arriving} photo${arriving === 1 ? ' is' : 's are'} still arriving from OneDrive. Try again in a moment.`, 'info', 7000); if (scans.length) draw(); }
+        else toast('“Letter scans to add” is empty. Save the scans there first, or click the box above to choose them from anywhere.', 'info', 6000);
+        return;
+      }
+      await fromDisk(got);
     } catch (e) { toast('Could not open the scans: ' + e.message, 'error', 8000); }
+  };
+  el.querySelector('#from-inbox')?.addEventListener('click', useInbox);
+  el.querySelector('#choose-inbox')?.addEventListener('click', async () => {
+    try { await fromDisk(await D['files:chooseScans']()); } catch (e) { toast('Could not open the scans: ' + e.message, 'error', 8000); }
   });
+  if (inbox) D['files:inboxCount']().then(n => { const x = el.querySelector('#inbox-n'); if (x) x.textContent = n ? `${n} waiting` : 'none waiting'; }).catch(() => {});
   const drop = el.querySelector('#drop');
   drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
-  el.querySelectorAll('input[name=mode]').forEach(r => r.addEventListener('change', () => { mode = r.value; refresh(); }));
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); addFiles([...e.dataTransfer.files]); });
+  if (fromInbox) useInbox();
+
   el.querySelector('#go').onclick = async () => {
     const go = el.querySelector('#go');
+    const dups = scans.filter((sc, i) => dupOf(sc, i));
+    if (dups.length && !await confirmBox(`${dups.length === 1 ? 'One scan is' : `${dups.length} scans are`} already in the archive. Add ${dups.length === 1 ? 'it' : 'them'} again anyway?`, { ok: 'Add anyway' })) return;
     go.disabled = true;
+    const letter = targetLetter || newLetter();
+    if (!targetLetter) letter.type = kind;
+    const ops = [], moved = [];
+    let done = 0;
     try {
-      const g = groups();
-      let done = 0;
-      const made = [];
-      const addedFrom = []; // disk paths of scans now safely in the archive
-      try {
-      for (const group of g) {
-        const letter = targetLetter || newLetter();
-        const ops = [];
-        for (const f of group) {
-          go.textContent = `Importing ${++done} of ${files.length}…`;
-          const page = await makePage(f, letter);
-          letter.pageIds = [...(letter.pageIds || []), page.id];
-          ops.push({ store: 'pages', value: page });
-        }
-        ops.push({ store: 'letters', value: letter });
-        await saveMany(ops);
-        await tidyFiles(letter);
-        made.push(letter);
-        for (const f of group) if (origin.has(f)) addedFrom.push(origin.get(f));
+      for (const sc of scans) {
+        go.textContent = `Saving ${++done} of ${scans.length}…`;
+        const page = await makePage(sc.file, letter, sc.side);
+        letter.pageIds = [...(letter.pageIds || []), page.id];
+        ops.push({ store: 'pages', value: page });
+        if (sc.path) moved.push({ path: sc.path, sha256: page.sha256 });
       }
-      } finally {
-        if (addedFrom.length) {
-          const n = await D['files:markAdded'](addedFrom).catch(() => 0);
-          if (n) toast(`${n} scan${n === 1 ? '' : 's'} moved to “Already added” in Letter scans to add.`, 'info', 5000);
-        }
-      }
-      m.close();
-      toast(targetLetter ? 'Pages added.' : `${made.length} letter${made.length === 1 ? '' : 's'} added.`, 'success');
-      if (targetLetter || made.length === 1) {
-        const want = `#/letter/${made[0].id}`;
-        if (location.hash === want) route(); else location.hash = want; // same letter already open: redraw it
-      } else route();
+      ops.push({ store: 'letters', value: letter });
+      await saveMany(ops);
+      await tidyFiles(letter);
     } catch (e) {
-      toast('Import failed: ' + e.message, 'error', 8000);
-      go.disabled = false;
-      go.textContent = 'Import';
+      toast('Adding failed: ' + e.message, 'error', 9000);
+      if (!targetLetter && !(letter.pageIds || []).length) S.letters.delete(letter.id);
+      go.disabled = false; go.textContent = 'Try again';
+      return;
     }
+    let out = { removed: 0, kept: 0 };
+    if (moved.length) out = await D['files:removeAdded'](moved).catch(() => ({ removed: 0, kept: moved.length }));
+    if (typeof out.waiting === 'number') { S.inboxCount = out.waiting; drawInboxChip(); }
+    D['backup:soon']?.().catch(() => {});
+    scans.forEach(x => x.url && URL.revokeObjectURL(x.url));
+    m.close();
+    const inboxLine = out.removed ? `${out.removed === moved.length ? 'Its scans have' : `${out.removed} of its scans have`} been moved out of “Letter scans to add” (they're in the Recycle Bin, just in case).` : '';
+    const keptLine = out.kept ? `${out.kept} scan${out.kept === 1 ? ' was' : 's were'} left in “Letter scans to add” because ${out.kept === 1 ? 'it' : 'they'} couldn't be checked against the archive copy.` : '';
+    if (targetLetter) {
+      toast(`Scans added to ${letter.ref}.`, 'success');
+      if (inboxLine) toast(inboxLine, 'info', 6000);
+      const want = `#/letter/${letter.id}`;
+      if (location.hash.split('?')[0] === want) route(); else location.hash = want;
+      return;
+    }
+    const d = modal(`<h2 class="ok">✓ ${esc(letter.ref)} added</h2>
+      <p>${esc(letter.type || 'Letter')} with ${esc(summary() || 'no scans')}. ${esc(inboxLine)}</p>
+      ${keptLine ? `<p class="small warn">${esc(keptLine)}</p>` : ''}
+      <p class="muted small">It's in the Letters list as “Not started”: transcribe it now or later. A backup of the new scans is made in a few minutes.</p>
+      <div class="modal-actions"><button class="btn" data-list>Back to the list</button><button class="btn" data-open>Open it now</button><button class="btn primary" data-next>Add the next letter</button></div>`);
+    d.el.querySelector('[data-list]').onclick = () => { d.close(); if (location.hash.startsWith('#/letters')) route(); else location.hash = '#/letters'; };
+    d.el.querySelector('[data-open]').onclick = () => { d.close(); location.hash = `#/letter/${letter.id}`; };
+    d.el.querySelector('[data-next]').onclick = () => { d.close(); if (currentView === 'letters') route(); openImport(null, { fromInbox: (S.inboxCount || 0) > 0 }); };
+    if (currentView === 'letters') route();
   };
 }
 
@@ -707,14 +1052,14 @@ async function viewingCopy(file) {
 
 // Copy a scan into the archive folder exactly as it is. Formats the program can't show (TIFF, BMP)
 // also get a high-quality JPEG viewing copy in the working folder; the original is never changed.
-async function makePage(file, letter) {
+async function makePage(file, letter, side = null) {
   const id = uid('pg_');
   const ext = (file.name.match(/\.([a-z0-9]+)$/i)?.[1] || 'jpg').toLowerCase().replace('jpeg', 'jpg');
   const showable = /^image\/(jpeg|png|webp|gif)$/.test(file.type);
   const shown = showable ? file : await viewingCopy(file);
   const thumb = await renderImage(shown, { maxSide: 480, quality: 0.8 });
   const saved = await D['files:addPage']({ pageId: id, letterRef: letter.ref, ext, bytes: new Uint8Array(await file.arrayBuffer()), thumb: new Uint8Array(await thumb.arrayBuffer()) });
-  const page = { id, letterId: letter.id, ...saved, side: /env|envelope/i.test(file.name) ? (/back|rear|reverse/i.test(file.name) ? 'env-back' : 'env-front') : 'page', fileName: file.name, rotation: 0, transcription: '', status: 'none', created: Date.now() };
+  const page = { id, letterId: letter.id, ...saved, side: side || guessSide(file.name), fileName: file.name, rotation: 0, transcription: '', status: 'none', created: Date.now() };
   if (!showable) {
     const view = await D['files:addPage']({ pageId: id, letterRef: letter.ref, ext: 'jpg', bytes: new Uint8Array(await shown.arrayBuffer()), working: true });
     page.viewFile = view.file; page.viewSha256 = view.sha256; page.viewSize = view.size;
@@ -731,15 +1076,20 @@ function viewLetter(main, id, params) {
   const ps = pagesOf(l);
   let pageIdx = Math.min(Math.max(0, Number(params.get('page') || 1) - 1), Math.max(0, ps.length - 1));
   let tab = sessionStorage.getItem('letterTab') || 'transcribe';
-  const order = sortedLetters();
+  // Previous / next follow the Letters list as it was last shown (filters and sorting).
+  const filtered = filterLetters();
+  const useList = filtered.some(x => x.id === l.id) && (filtered.length < S.letters.size || listState.sort !== 'ref');
+  const order = useList ? filtered : sortedLetters();
   const pos = order.findIndex(x => x.id === l.id);
   const prev = order[pos - 1], next = order[pos + 1];
+  const listNote = useList && filtered.length < S.letters.size ? `<span class="muted small" title="Previous and next follow the filtered Letters list">${pos + 1} of ${order.length} in your list</span>` : '';
 
   main.innerHTML = `
     <div class="letter-head">
       <a href="#/letters" class="btn link">‹ All letters</a>
       <h1><span class="ref">${esc(l.ref)}</span> <span id="lt-title">${esc(letterTitle(l))}</span></h1>
       <div class="head-actions">
+        ${listNote}
         ${prev ? `<a class="btn" href="#/letter/${prev.id}" title="Previous letter">‹ ${esc(prev.ref)}</a>` : ''}
         ${next ? `<a class="btn" href="#/letter/${next.id}" title="Next letter">${esc(next.ref)} ›</a>` : ''}
         <button class="btn danger-outline" id="del-letter">Delete letter</button>
@@ -777,10 +1127,10 @@ function viewLetter(main, id, params) {
   const drawStrip = () => {
     const pages = pagesOf(l);
     main.querySelector('#strip').innerHTML = pages.map((p, i) => `
-      <button class="strip-item ${i === pageIdx ? 'active' : ''}" data-i="${i}" title="Page ${i + 1}: ${esc(STATUS[p.status || 'none'].label)}">
-        <img src="${imageUrl(p, 'thumb')}" alt="Page ${i + 1}" style="transform:rotate(${p.rotation || 0}deg)">
-        <span class="strip-num">${i + 1}</span><span class="dot st-${p.status || 'none'}"></span>
-      </button>`).join('') + `<button class="strip-add" id="add-pages" title="Add pages">+<br><span>Add pages</span></button>`;
+      <button class="strip-item ${i === pageIdx ? 'active' : ''}" data-i="${i}" title="${esc(sideLabel(p, i))}: ${esc(STATUS[p.status || 'none'].label)}">
+        <img src="${imageUrl(p, 'thumb')}" alt="${esc(sideLabel(p, i))}" style="transform:rotate(${p.rotation || 0}deg)">
+        <span class="strip-num">${esc(sideLabel(p, i).replace(/^Side /, '').replace('Envelope front', 'Env').replace('Envelope back', 'Env b').replace('Picture side', 'Pic').replace('Enclosure', 'Enc'))}</span><span class="dot st-${p.status || 'none'}"></span>
+      </button>`).join('') + `<button class="strip-add" id="add-pages" title="Add more scans to this letter">+<br><span>Add scans</span></button>`;
     main.querySelectorAll('.strip-item').forEach(b => b.onclick = () => selectPage(Number(b.dataset.i)));
     main.querySelector('#add-pages').onclick = () => openImport(l);
   };
@@ -896,6 +1246,116 @@ function createViewer(el) {
   };
 }
 
+// Ask the AI for a first draft of one scan.
+async function aiReadPage(l, p) {
+  busy.add(p.id);
+  try {
+    const knownNames = [...S.people.values()].map(x => x.name).concat([...S.places.values()].map(x => x.name));
+    const ctx = [l.fromId && `written by ${personName(l.fromId)}`, l.toIds?.length && `to ${l.toIds.map(personName).join(' and ')}`, l.date && `dated ${formatDate(l.date, l.dateApprox)}`].filter(Boolean).join(', ');
+    const typeHint = l.type && l.type !== 'Letter' ? `This item is a ${l.type}.` : '';
+    const sideHint = p.side && p.side !== 'page' ? `This scan is the ${sideLabel(p, 0).toLowerCase()}.` : '';
+    const text = await transcribePage(S.settings, p, { knownNames, letterContext: [ctx, typeHint, sideHint].filter(Boolean).join(' '), imageBlob: await imageBlob(p) });
+    p.transcription = text;
+    p.status = 'ai';
+    delete p.checkedBy; delete p.checkedAt;
+    p._note = 'Before AI reading';
+    p.aiModel = S.settings.model || DEFAULT_MODEL;
+    await save('pages', p);
+    return true;
+  } finally {
+    busy.delete(p.id);
+  }
+}
+
+// What AI reading costs, roughly, per page (from the model list's own wording).
+function aiCostPerPage() {
+  const label = (MODELS.find(x => x.id === (S.settings.model || DEFAULT_MODEL)) || MODELS[0]).label;
+  const m = label.match(/(\d+)\s*-\s*(\d+)p/);
+  return m ? [Number(m[1]), Number(m[2])] : [2, 4];
+}
+const pounds = p => (p >= 100 ? `£${(p / 100).toFixed(2)}` : `${Math.round(p)}p`);
+
+// AI drafts for every scan not started yet, in the letters the list is showing.
+function openBatchAi(letters) {
+  if (!S.settings.apiKey) { needKey(); return; }
+  if (batchAi) { showBatchAi(); return; }
+  const todo = [];
+  for (const l of letters) for (const p of pagesOf(l)) if ((p.status || 'none') === 'none' && !(p.transcription || '').trim()) todo.push({ l, p });
+  if (!todo.length) { toast('Every scan in these letters has been started already.', 'info', 4000); return; }
+  const [lo, hi] = aiCostPerPage();
+  const nLetters = new Set(todo.map(x => x.l.id)).size;
+  const m = modal(`<h2>AI drafts for ${todo.length} scan${todo.length === 1 ? '' : 's'} ${infoBtn('batchAi')}</h2>
+    <p>The AI will read every scan not started yet in ${nLetters === letters.length ? 'the letters shown' : `${nLetters} of the letters shown`} (${nLetters} letter${nLetters === 1 ? '' : 's'}).</p>
+    <p><strong>Cost: roughly ${pounds(lo * todo.length)} to ${pounds(hi * todo.length)}</strong> from your Anthropic account, at ${lo}–${hi}p a scan with the model chosen in Settings. Envelopes usually cost less.</p>
+    <p class="muted small">It takes about half a minute a scan, and you can keep working meanwhile. Every draft is marked “AI draft” until you check it against the scan. You can stop at any time; drafts already made are kept.</p>
+    <div id="ba-progress"></div>
+    <div class="modal-actions"><button class="btn" data-close id="ba-close">Cancel</button><button class="btn primary" id="ba-go">Start</button></div>`);
+  m.el.querySelector('#ba-go').onclick = () => { m.close(); runBatchAi(todo); };
+}
+
+// The batch keeps running whether or not its window is open. A chip in the top bar shows how
+// far it has got and brings the window (with its Stop button) back.
+let batchAi = null;
+function runBatchAi(todo) {
+  const b = batchAi = { total: todo.length, done: 0, stop: false, failed: '', now: '', finished: false, view: null };
+  drawAiChip(); showBatchAi();
+  (async () => {
+    for (const { l, p } of todo) {
+      if (b.stop) break;
+      if ((p.transcription || '').trim() || busy.has(p.id)) { b.done++; continue; }
+      b.now = `${l.ref}, ${sideLabel(p, pagesOf(l).indexOf(p))}`; b.view?.();
+      try { await aiReadPage(l, p); b.done++; } catch (e) { b.failed = e.message; break; }
+      drawAiChip(); b.view?.();
+    }
+    b.finished = true; batchAi = null; drawAiChip(); b.view?.();
+    toast(`${b.done} AI draft${b.done === 1 ? '' : 's'} ready to check.${b.failed ? ' Stopped: ' + b.failed : ''}`, b.failed ? 'error' : 'success', 7000);
+    if (currentView === 'letters') route();
+  })();
+}
+function showBatchAi() {
+  const b = batchAi; if (!b) return;
+  const m = modal(`<h2>AI drafts</h2><div id="ba-progress"></div>
+    <div class="modal-actions"><button class="btn" data-close id="ba-close">Hide</button><button class="btn" id="ba-stop">Stop</button></div>`);
+  const prog = m.el.querySelector('#ba-progress'), stopBtn = m.el.querySelector('#ba-stop'), close = m.el.querySelector('#ba-close');
+  const draw = () => {
+    if (!document.body.contains(m.el)) { if (b.view === draw) b.view = null; return; }
+    if (b.finished) {
+      prog.innerHTML = `<p>${b.done} of ${b.total} drafted.${b.failed ? ` <span class="error">Stopped: ${esc(b.failed)}</span>` : b.stop ? ' Stopped.' : ''}</p>`;
+      stopBtn.remove(); close.textContent = 'Close'; return;
+    }
+    prog.innerHTML = `<div class="progress"><div style="width:${Math.round((b.done / b.total) * 100)}%"></div></div>
+      <p class="small">${b.stop ? 'Stopping after this scan…' : `Reading ${esc(b.now)} (${b.done + 1} of ${b.total})…`}</p>
+      <p class="muted small">You can hide this and keep working. The “AI drafting” button at the top brings it back.</p>`;
+    stopBtn.disabled = b.stop;
+  };
+  stopBtn.onclick = () => { b.stop = true; drawAiChip(); draw(); };
+  b.view = draw; draw();
+}
+function drawAiChip() {
+  const el = document.getElementById('ai-chip'); if (!el) return;
+  const b = batchAi;
+  if (!b) { el.innerHTML = ''; return; }
+  const text = `AI drafting ${Math.min(b.done + 1, b.total)} of ${b.total}${b.stop ? ' · stopping' : ' · Stop…'}`;
+  const btn = el.querySelector('button');
+  if (btn) { if (btn.textContent !== text) btn.textContent = text; return; } // update in place, so a click isn't lost
+  el.innerHTML = `<button type="button" class="bk-chip inbox" data-ai-batch title="Show the AI drafting, or stop it">${esc(text)}</button>`;
+}
+document.addEventListener('click', e => { document.querySelectorAll('details.pg-more[open]').forEach(d => { if (!d.contains(e.target)) d.open = false; }); });
+document.addEventListener('click', e => { if (e.target.closest('[data-ai-batch]')) { e.preventDefault(); showBatchAi(); } });
+
+// After the last scan has been moved out of a letter (or removed), ask whether to delete the
+// empty letter rather than leave an "Untitled letter" in the list. Never done without asking,
+// as details may have been typed in. Gaps in the numbering are fine: numbers are never reused.
+async function offerDeleteEmpty(l) {
+  if (!S.letters.has(l.id) || pagesOf(l).length) return false;
+  const typed = ['title', 'date', 'fromId', 'summary', 'notes', 'placeFrom', 'placeTo'].some(k => l[k]) || (l.toIds || []).length || (l.peopleIds || []).length;
+  const ok = await confirmBox(`${l.ref} has no scans left.${typed ? ' It still has some details typed in, which would go too.' : ''} Delete ${l.ref}?`, { ok: `Delete ${l.ref}`, cancel: 'Keep it', danger: typed });
+  if (!ok) return false;
+  await saveMany([{ store: 'letters', deleteId: l.id }]);
+  toast(`${l.ref} deleted.`);
+  return true;
+}
+
 function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
   const pages = pagesOf(l);
   if (!page) { body.innerHTML = '<p class="muted pad">Add the scans of this letter using “Add pages” on the left.</p>'; return; }
@@ -903,23 +1363,26 @@ function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
   const reading = busy.has(page.id);
   body.innerHTML = `
     <div class="tr-head">
-      <strong>Page ${idx + 1} of ${pages.length}</strong>
+      <strong title="File in the archive folder: ${esc((page.file || '').split('/').pop())}">${esc(sideLabel(page, idx))}</strong> <span class="muted small">scan ${idx + 1} of ${pages.length}</span>
       <select id="pg-side" class="small-select" aria-label="What this scan shows">${SIDES.map(([k, t]) => `<option value="${k}" ${k === (page.side || 'page') ? 'selected' : ''}>${t}</option>`).join('')}</select>
-      <span class="muted small" title="File in the archive folder">${esc((page.file || '').split('/').pop())}</span>
       <span class="spacer"></span>
-      <button class="btn small" id="pg-hist" title="Earlier versions of this transcription">History</button>
-      <button class="btn small" id="pg-up" ${idx === 0 ? 'disabled' : ''} title="Move this page earlier">↑ Move</button>
-      <button class="btn small" id="pg-down" ${idx === pages.length - 1 ? 'disabled' : ''} title="Move this page later">↓ Move</button>
-      <button class="btn small danger-outline" id="pg-del" title="Remove this page">Remove page</button>
+      <button class="btn small" id="pg-hist" title="Earlier versions of this transcription">History</button>${infoBtn('history')}
+      <details class="pg-more"><summary class="btn small" title="Move or remove this scan">This scan ▾</summary>
+        <div class="pg-menu">
+          <button class="btn small" id="pg-up" ${idx === 0 ? 'disabled' : ''}>↑ Move it earlier</button>
+          <button class="btn small" id="pg-down" ${idx === pages.length - 1 ? 'disabled' : ''}>↓ Move it later</button>
+          <button class="btn small" id="pg-moveto" title="This scan belongs to a different letter">Move to another letter…</button>
+          <button class="btn small danger-outline" id="pg-del">Remove this scan</button>
+        </div></details>
     </div>
     <div class="tr-actions">
-      <button class="btn primary" id="ai-read" ${reading ? 'disabled' : ''}>${reading ? 'Reading…' : (page.transcription || '').trim() ? 'Read again with AI' : 'Read this page with AI'}</button>
-      ${pages.length > 1 ? `<button class="btn" id="ai-read-all">Read all unread pages</button>` : ''}
+      <button class="btn primary" id="ai-read" ${reading ? 'disabled' : ''}>${reading ? 'Reading…' : (page.transcription || '').trim() ? 'Read again with AI' : 'Read this scan with AI'}</button>
+      ${pages.length > 1 ? `<button class="btn" id="ai-read-all">Read all unread scans</button>` : ''}
       <span class="spacer"></span>
-      <button class="btn small ${S.readingView ? 'on' : ''}" id="tr-reading" title="Show a tidy version with the marks removed and wartime terms explained">Reading view</button>
+      <button class="btn small ${S.readingView ? 'on' : ''}" id="tr-reading" title="Show a tidy version with the marks removed and wartime terms explained">Reading view</button>${infoBtn('readingView')}
     </div>
     <div class="marks" role="toolbar" aria-label="Transcription marks">
-      <span class="muted small">Marks:</span>
+      <span class="muted small">Marks ${infoBtn('marks')}</span>
       <button class="btn small" data-ins="[illegible]" title="A word that can't be read">[illegible]</button>
       <button class="btn small" data-ins=" [?]" title="The word before is uncertain">[?]</button>
       <button class="btn small" data-wrap="[crossed out: |]" title="Crossed-out words. Select them first, or type inside">crossed out</button>
@@ -930,7 +1393,7 @@ function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
       <button class="btn small" data-wrap="[private]|[/private]" title="A passage to leave out of exports and booklets">private</button>
     </div>
     ${st === 'ai' ? '<div class="banner info">This is an AI draft. Please compare it with the scan line by line, correct anything wrong, then mark it as checked.</div>' : ''}
-    <textarea id="tr-text" class="transcription" spellcheck="false" ${S.readingView ? 'hidden' : ''} placeholder="Type what this page says here, keeping the original spelling and line breaks.&#10;&#10;Or click “Read this page with AI” to get a first draft to correct.">${esc(page.transcription || '')}</textarea>
+    <textarea id="tr-text" class="transcription" spellcheck="false" ${S.readingView ? 'hidden' : ''} placeholder="Type what this scan says here, keeping the original spelling and line breaks.&#10;&#10;Or click “Read this scan with AI” to get a first draft to correct.">${esc(page.transcription || '')}</textarea>
     ${S.readingView ? `<div class="reading" id="tr-readview">${readingHtml(page.transcription || '')}</div>
       <p class="muted small">Dotted words are explained when you point at them. Select any other word and press <button class="btn small" id="tr-explain">Explain selected words</button> to ask the AI.</p>` : ''}
     <div class="tr-foot">
@@ -940,8 +1403,8 @@ function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
       <span class="muted small" id="tr-count"></span>
       ${checkedText(page) ? `<span class="muted small" id="tr-checkedby">${esc(checkedText(page))}</span>` : ''}
       <span class="spacer"></span>
-      ${st !== 'checked' ? '<button class="btn success" id="tr-checked">✓ Mark page as checked</button>' : ''}
-      ${idx < pages.length - 1 ? '<button class="btn" id="tr-next">Next page ›</button>' : ''}
+      ${st !== 'checked' ? '<button class="btn success" id="tr-checked">✓ Mark as checked</button>' : ''}
+      ${idx < pages.length - 1 ? '<button class="btn" id="tr-next">Next side ›</button>' : ''}
     </div>`;
 
   const ta = body.querySelector('#tr-text');
@@ -999,7 +1462,7 @@ function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
     page.status = 'checked'; page.checkedBy = who; page.checkedAt = Date.now();
     await save('pages', page);
     onChange();
-    toast(`Page ${idx + 1} marked as checked.`, 'success', 2000);
+    toast(`${sideLabel(page, idx)} marked as checked.`, 'success', 2000);
     if (idx < pages.length - 1) selectPage(idx + 1); else drawTranscribe(body, l, page, idx, { onChange, selectPage });
   });
   body.querySelector('#tr-next')?.addEventListener('click', () => { persist.flush(); selectPage(idx + 1); });
@@ -1016,34 +1479,52 @@ function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
   };
   body.querySelector('#pg-up').onclick = () => move(-1);
   body.querySelector('#pg-down').onclick = () => move(1);
+  body.querySelector('#pg-moveto').onclick = () => {
+    persist.flush?.();
+    const others = sortedLetters().filter(x => x.id !== l.id);
+    const row = x => `<button type="button" class="pick-person" data-to="${x.id}"><span class="ref">${esc(x.ref)}</span> <strong>${esc(letterTitle(x))}</strong>
+      <span class="muted small pk-sub">${esc([formatDate(x.date, x.dateApprox) || 'no date yet', `${pagesOf(x).length} scan${pagesOf(x).length === 1 ? '' : 's'}`].join(' · '))}</span></button>`;
+    const m = modal(`<h2>Move ${esc(sideLabel(page, idx).toLowerCase())} to another letter</h2>
+      <p class="muted">For a photo or scan that was added to the wrong letter. Its transcription goes with it, and the files are renamed to match.</p>
+      <input type="search" id="mv-q" placeholder="Search: a reference, a name or a date" aria-label="Search letters">
+      <div class="pick-list" id="mv-list"></div>
+      <div class="modal-actions"><button class="btn" data-new>Make it a new letter</button><button class="btn" data-close>Cancel</button></div>`, { wide: true });
+    const draw = () => {
+      const q = m.el.querySelector('#mv-q').value.trim().toLowerCase();
+      const hits = others.filter(x => !q || [x.ref, letterTitle(x), formatDate(x.date, x.dateApprox), personName(x.fromId)].join(' ').toLowerCase().includes(q)).slice(0, 60);
+      m.el.querySelector('#mv-list').innerHTML = hits.length ? hits.map(row).join('') : '<p class="muted small">No letters match.</p>';
+    };
+    draw();
+    m.el.querySelector('#mv-q').addEventListener('input', draw);
+    const moveTo = async target => {
+      m.close();
+      l.pageIds = l.pageIds.filter(x => x !== page.id);
+      target.pageIds = [...(target.pageIds || []), page.id];
+      page.letterId = target.id;
+      await saveMany([{ store: 'pages', value: page }, { store: 'letters', value: l }, { store: 'letters', value: target }]);
+      await tidyFiles(target); // first, so the scan leaves this letter's folder before the rest are renumbered
+      await tidyFiles(l);
+      toast(`Moved to ${target.ref}.`, 'success', 5000);
+      if (pagesOf(l).length) { route(); return; }
+      await offerDeleteEmpty(l);
+      location.hash = `#/letter/${target.id}`;
+    };
+    m.el.addEventListener('click', e => { const b = e.target.closest('[data-to]'); if (b) moveTo(S.letters.get(b.dataset.to)); });
+    m.el.querySelector('[data-new]').onclick = async () => { const t = newLetter(); await save('letters', t); moveTo(t); };
+    setTimeout(() => m.el.querySelector('#mv-q').focus(), 30);
+  };
   body.querySelector('#pg-del').onclick = async () => {
-    if (!await confirmBox(`Remove page ${idx + 1} and its transcription from this letter?`, { ok: 'Remove page', danger: true })) return;
+    if (!await confirmBox(`Remove ${sideLabel(page, idx).toLowerCase()} (scan ${idx + 1}) and its transcription from this letter?`, { ok: 'Remove scan', danger: true })) return;
     persist.cancel?.();
     l.pageIds = l.pageIds.filter(x => x !== page.id);
     await saveMany([{ store: 'pages', deleteId: page.id }, { store: 'letters', value: l }]);
     await D['files:trash']([page.file, page.viewFile].filter(Boolean)).catch(() => {});
     await tidyFiles(l);
+    if (!pagesOf(l).length && await offerDeleteEmpty(l)) { location.hash = '#/letters'; return; }
     selectPage(Math.max(0, idx - 1));
   };
 
-  const readPage = async (p) => {
-    busy.add(p.id);
-    try {
-      const knownNames = [...S.people.values()].map(x => x.name).concat([...S.places.values()].map(x => x.name));
-      const ctx = [l.fromId && `written by ${personName(l.fromId)}`, l.toIds?.length && `to ${l.toIds.map(personName).join(' and ')}`, l.date && `dated ${formatDate(l.date, l.dateApprox)}`].filter(Boolean).join(', ');
-      const typeHint = l.type && l.type !== 'Letter' ? `This item is a ${l.type}.` : '';
-      const text = await transcribePage(S.settings, p, { knownNames, letterContext: [ctx, typeHint].filter(Boolean).join(' '), imageBlob: await imageBlob(p) });
-      p.transcription = text;
-      p.status = 'ai';
-      delete p.checkedBy; delete p.checkedAt;
-      p._note = 'Before AI reading';
-      p.aiModel = S.settings.model || DEFAULT_MODEL;
-      await save('pages', p);
-      return true;
-    } finally {
-      busy.delete(p.id);
-    }
-  };
+  const readPage = p => aiReadPage(l, p);
   const redrawIfCurrent = p => { if (currentView === 'letter' && document.getElementById('tr-text') && pagesOf(l)[idx]?.id === p.id) drawTranscribe(body, l, p, idx, { onChange, selectPage }); };
 
   body.querySelector('#ai-read').onclick = async () => {
@@ -1074,7 +1555,7 @@ function drawTranscribe(body, l, page, idx, { onChange, selectPage }) {
       btn.textContent = `Reading page ${++n} of ${todo.length}…`;
       try { await readPage(p); onChange(); } catch (e) { toast(e.message, 'error', 9000); break; }
     }
-    btn.textContent = 'Read all unread pages'; btn.disabled = false;
+    btn.textContent = 'Read all unread scans'; btn.disabled = false;
     toast('Finished reading. Please check each page against its scan.', 'success');
     redrawIfCurrent(pagesOf(l)[idx]);
   });
@@ -1093,17 +1574,14 @@ const checkedText = p => p.status === 'checked' && p.checkedBy ? `Checked by ${p
 
 function needKey() {
   const m = modal(`<h2>AI reading needs an API key</h2>
-    <p>To let the AI read pages, add a Claude API key in Settings. It costs a few pence per page, paid to Anthropic. The manual explains how to get one.</p>
+    <p>To let the AI read pages, add a Claude API key in Settings. It costs a few pence per page, paid to Anthropic. Settings › AI reading explains how to get a key, step by step (about five minutes).</p>
     <p>You can still type every letter yourself without a key.</p>
     <div class="modal-actions"><button class="btn" data-close>Not now</button><a class="btn primary" href="#/settings" data-close>Go to Settings</a></div>`);
   return m;
 }
 
 function drawDetails(body, l, onTitle) {
-  const peopleNames = () => [...S.people.values()].map(p => p.name).sort(naturalCompare);
   const placeNames = () => [...S.places.values()].map(p => p.name).sort(naturalCompare);
-  const seriesNames = [...new Set([...S.letters.values()].map(x => x.series).filter(Boolean))].sort(naturalCompare);
-  const others = sortedLetters().filter(x => x.id !== l.id);
   const repliesHere = [...S.letters.values()].filter(x => x.repliesTo === l.id).sort((a, b) => naturalCompare(a.ref, b.ref));
   const type = l.type || 'Letter';
   const v = k => esc(l[k] || '');
@@ -1115,20 +1593,19 @@ function drawDetails(body, l, onTitle) {
         <button class="btn small" id="d-hist">History</button>
         <span class="muted small">The AI reads the typed text and proposes the fields below for you to accept.</span>
       </div>
-      <div class="grid3">
-        <label>Reference number<input id="d-ref" value="${esc(l.ref)}"></label>
-        <label>Type<select id="d-type">${LETTER_TYPES.map(t => `<option ${t === type ? 'selected' : ''}>${t}</option>`).join('')}${LETTER_TYPES.includes(type) ? '' : `<option selected>${esc(type)}</option>`}</select></label>
-        <label>Group <span class="muted">(optional)</span><input id="d-series" data-k="series" list="dl-series" value="${v('series')}" placeholder="e.g. Fred to Mary, 1940–45"></label>
+      <div class="grid2">
+        <label>Reference number ${infoBtn('ref')}<input id="d-ref" value="${esc(l.ref)}"></label>
+        <label>Type ${infoBtn('type')}<select id="d-type">${LETTER_TYPES.map(t => `<option ${t === type ? 'selected' : ''}>${t}</option>`).join('')}${LETTER_TYPES.includes(type) ? '' : `<option selected>${esc(type)}</option>`}</select></label>
       </div>
-      ${txt('d-title', 'Short title <span class="muted">(optional, e.g. “First letter from camp”)</span>', 'title')}
+      ${txt('d-title', `Short title <span class="muted">(optional, e.g. “First letter from camp”)</span> ${infoBtn('title')}`, 'title')}
       ${typeFields(l)}
 
       <h3 class="d-sec">When</h3>
       <div class="grid2">
-        <label>Date written<input id="d-date" value="${esc(l.dateText || formatDate(l.date, l.dateApprox))}" placeholder="e.g. 12 May 1943, May 1943, c. 1943"><span class="hint" id="d-date-hint"></span></label>
-        ${txt('d-postmark', 'Postmark', 'postmark', 'date and place or number on the postmark')}
+        <label>Date written ${infoBtn('date')}<input id="d-date" value="${esc(l.dateText || formatDate(l.date, l.dateApprox))}" placeholder="e.g. 12 May 1943, May 1943, c. 1943"><span class="hint" id="d-date-hint"></span></label>
+        ${txt('d-postmark', `Postmark ${infoBtn('postmark')}`, 'postmark', 'date and place or number on the postmark')}
       </div>
-      <details class="sub" ${l.dateEarliest || l.dateLatest || l.dateEvidence ? 'open' : ''}><summary>Undated? Record a date range and the evidence</summary>
+      <details class="sub" ${l.dateEarliest || l.dateLatest || l.dateEvidence ? 'open' : ''}><summary>Undated? Record a date range and the evidence ${infoBtn('dateRange')}</summary>
         <div class="grid2">
           <label>Earliest possible date<input id="d-early" value="${esc(l.dateEarliestText || formatDate(l.dateEarliest))}" placeholder="e.g. June 1944"></label>
           <label>Latest possible date<input id="d-late" value="${esc(l.dateLatestText || formatDate(l.dateLatest))}" placeholder="e.g. August 1944"></label>
@@ -1138,35 +1615,35 @@ function drawDetails(body, l, onTitle) {
 
       <h3 class="d-sec">From</h3>
       <div class="grid2">
-        <label>Writer<input id="d-from" list="dl-people" value="${esc(personName(l.fromId))}" placeholder="Name"></label>
-        <div class="field"><span class="label">Written from (place)</span><div id="d-place"></div></div>
+        <div class="field"><span class="label">Writer ${infoBtn('writer')}</span><div id="d-from"></div></div>
+        <div class="field"><span class="label">Written from (place) ${infoBtn('placeFrom')}</span><div id="d-place"></div></div>
       </div>
-      <label>Sender's address as written <span class="muted">(copy it exactly: service number, rank, unit, FPO, ship or camp)</span><textarea id="d-fromaddr" data-k="fromAddress" rows="2" placeholder="e.g. 14472331 Pte J. Smith, B Coy, 2nd Bn Royal Norfolk Regt, c/o APO">${v('fromAddress')}</textarea></label>
+      <label>Sender's address as written <span class="muted">(copy it exactly: service number, rank, unit, FPO, ship or camp)</span> ${infoBtn('fromAddress')}<textarea id="d-fromaddr" data-k="fromAddress" rows="2" placeholder="e.g. 14472331 Pte J. Smith, B Coy, 2nd Bn Royal Norfolk Regt, c/o APO">${v('fromAddress')}</textarea></label>
       <div id="d-addr-hint-from"></div>
       <div class="grid2">
-        ${txt('d-lnum', "Writer's own letter number", 'letterNumber', 'e.g. 23, if the writer numbered their letters')}
-        ${txt('d-fpo', 'Field Post Office or APO number', 'fpo', 'e.g. FPO 302')}
+        ${txt('d-lnum', `Writer's own letter number ${infoBtn('letterNumber')}`, 'letterNumber', 'e.g. 23, if the writer numbered their letters')}
+        ${txt('d-fpo', `Field Post Office or APO number ${infoBtn('fpo')}`, 'fpo', 'e.g. FPO 302')}
       </div>
 
       <h3 class="d-sec">To</h3>
       <div class="grid2">
-        <div class="field"><span class="label">Recipients</span><div id="d-to"></div></div>
-        <div class="field"><span class="label">Sent to (place)</span><div id="d-toplace"></div></div>
+        <div class="field"><span class="label">Recipients ${infoBtn('recipients')}</span><div id="d-to"></div></div>
+        <div class="field"><span class="label">Sent to (place) ${infoBtn('placeTo')}</span><div id="d-toplace"></div></div>
       </div>
-      <label>Recipient's address as written<textarea id="d-toaddr" data-k="toAddress" rows="2" placeholder="e.g. Mrs E. Hughes, 14 Mill Lane, Bolton, Lancs">${v('toAddress')}</textarea></label>
+      <label>Recipient's address as written ${infoBtn('toAddress')}<textarea id="d-toaddr" data-k="toAddress" rows="2" placeholder="e.g. Mrs E. Hughes, 14 Mill Lane, Bolton, Lancs">${v('toAddress')}</textarea></label>
       <div id="d-addr-hint-to"></div>
-      <label>This replies to<select id="d-replies"><option value="">(not known, or not a reply)</option>${others.map(x => `<option value="${x.id}" ${x.id === l.repliesTo ? 'selected' : ''}>${esc(x.ref)} · ${esc(letterTitle(x))}${x.date ? ' · ' + esc(formatDate(x.date, x.dateApprox)) : ''}</option>`).join('')}</select></label>
-      ${txt('d-repliesnote', 'Reply clue <span class="muted">(what the letter says, e.g. “thanks for yours of the 5th”)</span>', 'repliesToNote')}
+      <div class="field"><span class="label">This replies to ${infoBtn('repliesTo')}</span><div class="row"><button type="button" class="btn" id="d-replies">${l.repliesTo && S.letters.get(l.repliesTo) ? `↩ ${esc(S.letters.get(l.repliesTo).ref)} · ${esc(letterTitle(S.letters.get(l.repliesTo)))}` : 'Not a reply, or not known · Choose…'}</button>${l.repliesTo ? '<button type="button" class="btn small" id="d-replies-clear">Clear</button>' : ''}</div></div>
+      ${txt('d-repliesnote', `Reply clue <span class="muted">(what the letter says, e.g. “thanks for yours of the 5th”)</span> ${infoBtn('replyClue')}`, 'repliesToNote')}
       ${repliesHere.length ? `<p class="small">Answered by: ${repliesHere.map(x => `<a href="#/letter/${x.id}">${esc(x.ref)}</a>`).join(', ')}</p>` : ''}
       ${l.fromId && (l.toIds || []).length ? `<p class="small"><a href="#/conversation?a=${l.fromId}&b=${l.toIds[0]}">Read the letters between ${esc(personName(l.fromId))} and ${esc(personName(l.toIds[0]))} as a conversation ›</a></p>` : ''}
 
       <h3 class="d-sec">Contents</h3>
-      <label>Summary<textarea id="d-summary" data-k="summary" rows="4" placeholder="A few sentences on what the letter is about">${v('summary')}</textarea></label>
-      <div class="field"><span class="label">People mentioned</span><div id="d-people"></div></div>
-      <div class="field"><span class="label">Places mentioned</span><div id="d-places"></div></div>
-      <div class="field"><span class="label">Tags / themes</span><div id="d-tags"></div></div>
+      <label>Summary ${infoBtn('summary')}<textarea id="d-summary" data-k="summary" rows="4" placeholder="A few sentences on what the letter is about">${v('summary')}</textarea></label>
+      <div class="field"><span class="label">People mentioned ${infoBtn('peopleMentioned')}</span><div id="d-people"></div></div>
+      <div class="field"><span class="label">Places mentioned ${infoBtn('placesMentioned')}</span><div id="d-places"></div></div>
+      <div class="field"><span class="label">Tags / themes ${infoBtn('tags')}</span><div id="d-tags"></div></div>
 
-      <h3 class="d-sec">Censorship</h3>
+      <h3 class="d-sec">Censorship ${infoBtn('censor')}</h3>
       <div class="grid3">
         ${txt('d-cstamp', 'Censor stamp or label', 'censor', 'e.g. Passed by Censor')}
         ${txt('d-cnum', 'Censor number', 'censorNumber', 'e.g. 1234')}
@@ -1179,24 +1656,22 @@ function drawDetails(body, l, onTitle) {
 
       <h3 class="d-sec">The original</h3>
       <div class="grid2">
-        ${txt('d-physical', 'Where the original is kept', 'physicalLocation', 'e.g. Box 1, Folder 3')}
-        ${txt('d-condition', 'Condition', 'condition', 'e.g. good, torn fold, faded pencil')}
+        ${txt('d-physical', `Where the original is kept ${infoBtn('physical')}`, 'physicalLocation', 'e.g. Box 1, Folder 3')}
+        ${txt('d-condition', `Condition ${infoBtn('condition')}`, 'condition', 'e.g. good, torn fold, faded pencil')}
       </div>
-      ${txt('d-prov', 'Where it came from <span class="muted">(whose bundle, and how it reached you)</span>', 'provenance', 'e.g. Gran’s tin of letters, given by Aunt May in 2025', 'list="dl-prov"')}
-      ${txt('d-enclosures', 'Enclosures', 'enclosures', 'e.g. photograph, pressed flower, newspaper cutting')}
+      ${txt('d-prov', `Where it came from <span class="muted">(whose bundle, and how it reached you)</span> ${infoBtn('provenance')}`, 'provenance', 'e.g. Gran’s tin of letters, given by Aunt May in 2025', 'list="dl-prov"')}
+      ${txt('d-enclosures', `Enclosures ${infoBtn('enclosures')}`, 'enclosures', 'e.g. photograph, pressed flower, newspaper cutting')}
 
-      <h3 class="d-sec">Privacy and rights</h3>
-      <label class="inline"><input type="checkbox" id="d-private" ${l.private ? 'checked' : ''}> Private: leave this letter out of exports, booklets and Word documents</label>
+      <h3 class="d-sec">Privacy and rights ${infoBtn('rights')}</h3>
+      <label class="inline"><input type="checkbox" id="d-private" ${l.private ? 'checked' : ''}> Private: leave this letter out of exports, booklets and Word documents ${infoBtn('private')}</label>
       <div class="grid2">
         ${txt('d-rights', 'Copyright holder', 'rightsHolder', "usually the writer's heirs")}
         ${txt('d-perm', 'Permission to share or publish', 'permission', 'e.g. family only; agreed by Aunt May 2026')}
       </div>
       <p class="muted small">Unpublished letters by writers who died before 1969 stay in UK copyright until 31 December 2039, so ask the writer's family before publishing them. Mark single passages as private with the <em>private</em> button above the transcription.</p>
 
-      <label>Notes<textarea id="d-notes" data-k="notes" rows="4" placeholder="Anything else: family background, questions to ask relatives">${v('notes')}</textarea></label>
-      <datalist id="dl-people">${peopleNames().map(n => `<option value="${esc(n)}">`).join('')}</datalist>
+      <label>Notes ${infoBtn('notes')}<textarea id="d-notes" data-k="notes" rows="4" placeholder="Anything else: family background, questions to ask relatives">${v('notes')}</textarea></label>
       <datalist id="dl-places">${placeNames().map(n => `<option value="${esc(n)}">`).join('')}</datalist>
-      <datalist id="dl-series">${seriesNames.map(n => `<option value="${esc(n)}">`).join('')}</datalist>
       <datalist id="dl-prov">${[...new Set([...S.letters.values()].map(x => x.provenance).filter(Boolean))].sort(naturalCompare).map(n => `<option value="${esc(n)}">`).join('')}</datalist>
     </div>`;
 
@@ -1211,7 +1686,8 @@ function drawDetails(body, l, onTitle) {
     persist();
   }));
   body.querySelector('#d-type').onchange = e => { l.type = e.target.value; persist.flush(); save('letters', l).then(() => drawDetails(body, l, onTitle)); };
-  body.querySelector('#d-replies').onchange = e => { l.repliesTo = e.target.value || null; persist(); };
+  body.querySelector('#d-replies').onclick = () => { persist.flush(); pickReply(l, id => { l.repliesTo = id; save('letters', l).then(() => drawDetails(body, l, onTitle)); }); };
+  body.querySelector('#d-replies-clear')?.addEventListener('click', () => { l.repliesTo = null; persist.flush(); save('letters', l).then(() => drawDetails(body, l, onTitle)); });
   body.querySelector('#d-hist').onclick = () => { persist.flush(); showHistory('letters', l, h => `<p><strong>${esc(h.ref)}</strong> ${esc(h.title || '')}</p><p class="small">${esc([h.dateText, h.summary].filter(Boolean).join(' · '))}</p>`, r => { Object.assign(l, r); drawDetails(body, l, onTitle); onTitle(); }); };
   body.querySelector('#d-ref').addEventListener('change', async e => {
     const nv = e.target.value.trim();
@@ -1241,12 +1717,12 @@ function drawDetails(body, l, onTitle) {
   dateField('#d-early', 'dateEarliestText', 'dateEarliest', null, null);
   dateField('#d-late', 'dateLatestText', 'dateLatest', null, null);
 
-  body.querySelector('#d-from').addEventListener('change', async e => { l.fromId = await resolveName('person', e.target.value); persist(); addressHints(); });
+  personPicker(body.querySelector('#d-from'), { ids: l.fromId ? [l.fromId] : [], single: true, placeholder: 'Who wrote it', onChange: ids => { l.fromId = ids[0] || null; persist(); addressHints(); } });
   placeField(body.querySelector('#d-place'), { placeId: l.placeId, placeholder: 'Town, camp or ship', onPick: id => { l.placeId = id; persist(); } });
   placeField(body.querySelector('#d-toplace'), { placeId: l.toPlaceId, placeholder: 'Where it was sent', onPick: id => { l.toPlaceId = id; persist(); } });
 
   const multi = (sel, kind, key, placeholder, sugg) => chipInput(body.querySelector(sel), {
-    values: kind === 'tag' ? (l[key] || []) : (l[key] || []).map(kind === 'person' ? personName : placeName).filter(Boolean),
+    values: kind === 'tag' ? (l[key] || []) : (l[key] || []).map(placeName).filter(Boolean),
     suggestions: sugg, placeholder,
     onChange: async names => {
       if (kind === 'tag') l[key] = names.map(n => n.toLowerCase());
@@ -1255,8 +1731,8 @@ function drawDetails(body, l, onTitle) {
       if (key === 'toIds') addressHints();
     },
   });
-  multi('#d-to', 'person', 'toIds', 'Add a name, press Enter', peopleNames);
-  multi('#d-people', 'person', 'peopleIds', 'Add a name, press Enter', peopleNames);
+  personPicker(body.querySelector('#d-to'), { ids: l.toIds || [], placeholder: 'Add a name', onChange: ids => { l.toIds = ids; persist(); addressHints(); } });
+  personPicker(body.querySelector('#d-people'), { ids: l.peopleIds || [], placeholder: 'Add a name', onChange: ids => { l.peopleIds = ids; persist(); } });
   multi('#d-places', 'place', 'placeIds', 'Add a place, press Enter', placeNames);
   multi('#d-tags', 'tag', 'tags', 'Add a tag, press Enter', allTags);
 
@@ -1285,13 +1761,50 @@ function drawDetails(body, l, onTitle) {
     const btn = body.querySelector('#ai-suggest');
     btn.disabled = true; btn.textContent = 'Reading the transcription…';
     try {
-      const sug = await suggestDetails(S.settings, publicText(letterText(l)), { knownPeople: [...S.people.values()].map(p => p.name), knownPlaces: [...S.places.values()].map(p => p.name) });
+      const sug = await suggestDetails(S.settings, publicText(letterText(l)), {
+        knownPeople: [...S.people.values()].map(p => [p.name, p.aka && `also known as ${p.aka}`, p.relationship, p.lifeDates].filter(Boolean).join(', ')),
+        knownPlaces: [...S.places.values()].map(p => p.name),
+        writer: personName(l.fromId), recipients: (l.toIds || []).map(personName),
+      });
       reviewSuggestions(l, sug, () => drawDetails(body, l, onTitle));
     } catch (e) {
       toast(e.message, 'error', 9000);
     }
     btn.disabled = false; btn.textContent = '✨ Suggest details from the transcription';
   };
+}
+
+// Choosing the letter this one answers: the likely ones first (from the person being written
+// to, sent to the writer, shortly before), then every other letter, with a search box.
+function pickReply(l, onPick) {
+  const when = x => x.date || x.dateEarliest || '';
+  const mine = when(l);
+  const clueDay = (String(l.repliesToNote || '').match(/\b(\d{1,2})(?:st|nd|rd|th)?\b/) || [])[1];
+  const likely = [...S.letters.values()].filter(x => x.id !== l.id && l.fromId && x.fromId && (l.toIds || []).includes(x.fromId) && (x.toIds || []).includes(l.fromId) && (!mine || !when(x) || when(x) <= mine))
+    .sort((a, b) => {
+      const ca = clueDay && a.date && Number(a.date.slice(8, 10)) === Number(clueDay), cb = clueDay && b.date && Number(b.date.slice(8, 10)) === Number(clueDay);
+      if (ca !== cb) return ca ? -1 : 1;
+      return when(b).localeCompare(when(a));
+    }).slice(0, 12);
+  const row = x => `<button type="button" class="pick-person" data-id="${x.id}"><span class="ref">${esc(x.ref)}</span> <strong>${esc(letterTitle(x))}</strong>
+    <span class="muted small pk-sub">${esc([formatDate(x.date, x.dateApprox) || (x.dateEarliest ? 'about ' + formatDate(x.dateEarliest) : 'undated'), [personName(x.fromId), (x.toIds || []).map(personName).join(', ')].filter(Boolean).join(' → ')].filter(Boolean).join(' · '))}${clueDay && x.date && Number(x.date.slice(8, 10)) === Number(clueDay) ? ' · matches the reply clue' : ''}</span></button>`;
+  const who = l.fromId && (l.toIds || []).length ? `letters from ${(l.toIds || []).map(personName).join(' or ')} to ${personName(l.fromId)}${mine ? ', written before this one' : ''}` : '';
+  const m = modal(`<h2>Which letter does ${esc(l.ref)} reply to?</h2>
+    <input type="search" id="rp-q" placeholder="Search: a reference, a name, a date or a word" aria-label="Search letters">
+    <div id="rp-likely">${who ? `<h3 class="small-head">Most likely: ${esc(who)}</h3>${likely.length ? `<div class="pick-list">${likely.map(row).join('')}</div>` : `<p class="muted small">None in the archive yet.${l.repliesToNote ? ` The reply clue (“${esc(l.repliesToNote)}”) keeps the hint until that letter turns up.` : ' Write what the letter says in the Reply clue box, so the hint is kept until that letter turns up.'}</p>`}` : '<p class="muted small">Fill in the writer and recipient first and the likely letters will be shown here.</p>'}</div>
+    <h3 class="small-head">All letters</h3><div class="pick-list" id="rp-all"></div>
+    <div class="modal-actions"><button class="btn" data-none>Not a reply / not known</button><button class="btn" data-close>Cancel</button></div>`, { wide: true });
+  const all = sortedLetters().filter(x => x.id !== l.id);
+  const draw = () => {
+    const q = m.el.querySelector('#rp-q').value.trim().toLowerCase();
+    const hits = all.filter(x => !q || [x.ref, letterTitle(x), formatDate(x.date, x.dateApprox), x.dateText, personName(x.fromId), (x.toIds || []).map(personName).join(' '), x.summary].join(' ').toLowerCase().includes(q)).slice(0, 60);
+    m.el.querySelector('#rp-all').innerHTML = hits.length ? hits.map(row).join('') : '<p class="muted small">No letters match.</p>';
+  };
+  draw();
+  m.el.querySelector('#rp-q').addEventListener('input', draw);
+  m.el.addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) { m.close(); onPick(b.dataset.id); } });
+  m.el.querySelector('[data-none]').onclick = () => { m.close(); onPick(null); };
+  setTimeout(() => m.el.querySelector('#rp-q').focus(), 30);
 }
 
 // Extra fields for particular kinds of wartime post.
@@ -1354,36 +1867,51 @@ function reviewSuggestions(l, s, done) {
   // Names: each one can be ticked separately. Names not yet in the archive start unticked and are
   // marked "new", so "Mum", "Bert" and "Albert Hughes" don't quietly become three different people.
   const NAME_ROWS = { from: 'person', to: 'person', people: 'person', place: 'place', toPlace: 'place', places: 'place' };
-  const isNew = (kind, n) => !findByName(kind === 'person' ? S.people : S.places, n);
-  const newBadge = '<span class="badge new" title="Not in the archive yet. Tick it to add it, or check the spelling first.">new</span>';
+  // How sure we are which person or place a suggested name means. Only a single clear match
+  // starts ticked; anything else is asked about when the suggestions are applied.
+  const nameState = (kind, n) => {
+    if (kind === 'place') return findByName(S.places, n) ? 'known' : 'new';
+    if (isFamilyWord(n)) return 'family';
+    const { exact, near } = matchPeople([...S.people.values()], n);
+    if (exact.length === 1) return 'known';
+    if (exact.length > 1) return 'several';
+    return near.length ? 'similar' : 'new';
+  };
+  const BADGES = {
+    new: '<span class="badge new" title="Not in the archive yet. Tick it to add it, or check the spelling first.">new</span>',
+    several: '<span class="badge new" title="More than one person in the archive has this name. You will be asked which one.">several with this name</span>',
+    similar: '<span class="badge new" title="Someone with a similar name is already in the archive. You will be asked whether it is them.">similar name listed</span>',
+    family: '<span class="badge new" title="A family word means different people in different letters. You will be asked who it is.">who is this?</span>',
+  };
   const cell = (k, val) => {
     if (NAME_ROWS[k] && ['to', 'people', 'places'].includes(k)) {
       const names = val.split(';').map(x => x.trim()).filter(Boolean);
-      return `<div class="namelist">${names.map((n, i) => { const nw = isNew(NAME_ROWS[k], n); return `<label class="inline"><input type="checkbox" data-n="${k}" data-i="${i}" ${nw ? '' : 'checked'}> <input data-nv="${k}" data-i="${i}" value="${esc(n)}">${nw ? newBadge : ''}</label>`; }).join('')}</div>`;
+      return `<div class="namelist">${names.map((n, i) => { const st = nameState(NAME_ROWS[k], n); return `<label class="inline"><input type="checkbox" data-n="${k}" data-i="${i}" ${st === 'known' ? 'checked' : ''}> <input data-nv="${k}" data-i="${i}" value="${esc(n)}">${BADGES[st] || ''}</label>`; }).join('')}</div>`;
     }
     const input = ['summary', 'fromAddress', 'toAddress'].includes(k) ? `<textarea data-v="${k}" rows="3">${esc(val)}</textarea>` : `<input data-v="${k}" value="${esc(val)}">`;
-    return input + (NAME_ROWS[k] && isNew(NAME_ROWS[k], val) ? newBadge : '');
+    return input + (NAME_ROWS[k] ? BADGES[nameState(NAME_ROWS[k], val)] || '' : '');
   };
   const ticked = (k, val, cur) => {
-    if (NAME_ROWS[k] && isNew(NAME_ROWS[k], val)) return false;
+    if (NAME_ROWS[k] && nameState(NAME_ROWS[k], val) !== 'known') return false;
     return !cur || k === 'tags';
   };
   const m = modal(`<h2>Suggested details</h2>
-    <p class="muted">Tick the suggestions you want to use. You can edit any of them before applying. Names marked <span class="badge new">new</span> aren't in the archive yet, so they start unticked: check whether they're someone already listed under another name first.</p>
+    <p class="muted">Tick the suggestions you want to use. You can edit any of them before applying. Names that aren't clearly someone already in the archive start unticked and are marked: if you tick them, you'll be asked who they are, so the same person isn't added twice and people who share a name aren't mixed up.</p>
     <table class="sugg"><thead><tr><th></th><th>Field</th><th>Suggestion</th><th>Currently</th></tr></thead><tbody>
     ${rows.map(([k, label, val, cur]) => `<tr><td>${['to', 'people', 'places'].includes(k) ? '' : `<input type="checkbox" data-k="${k}" ${ticked(k, val, cur) ? 'checked' : ''} aria-label="Use ${esc(label)}">`}</td>
       <td>${esc(label)}</td><td>${cell(k, val)}</td><td class="muted">${esc(cur || '—')}</td></tr>`).join('')}
     </tbody></table>
-    <p class="muted small">Ticked new names are added to the People and Places lists.</p>
+    <p class="muted small">Ticked new names are added to the People and Places lists. Family words like “Mother” are never added as a person: you'll be asked who is meant.</p>
     <div class="modal-actions"><button class="btn" data-close>Cancel</button><button class="btn primary" id="apply">Apply ticked suggestions</button></div>`, { wide: true });
   m.el.querySelector('#apply').onclick = async () => {
     const val = k => m.el.querySelector(`[data-v="${k}"]`).value.trim();
     const split = k => val(k).split(';').map(x => x.trim()).filter(Boolean);
     const use = k => m.el.querySelector(`[data-k="${k}"]`)?.checked;
     const pickedNames = k => [...m.el.querySelectorAll(`[data-n="${k}"]`)].filter(c => c.checked).map(c => m.el.querySelector(`[data-nv="${k}"][data-i="${c.dataset.i}"]`).value.trim()).filter(Boolean);
-    const ids = async (kind, names) => { const out = []; for (const n of names) out.push(await resolveName(kind, n)); return out.filter(Boolean); };
+    const ctx = `${l.ref}`;
+    const ids = async (kind, names) => { const out = []; for (const n of names) out.push(kind === 'person' ? await choosePerson(n, { context: ctx }) : await resolveName(kind, n)); return out.filter(Boolean); };
     if (use('date')) { const p = parseDate(val('date')); l.dateText = val('date'); l.date = p ? p.value : ''; l.dateApprox = p ? p.approx : false; }
-    if (use('from')) l.fromId = await resolveName('person', val('from'));
+    if (use('from')) l.fromId = (await choosePerson(val('from'), { context: ctx })) || l.fromId;
     const toNames = pickedNames('to');
     if (toNames.length) l.toIds = [...new Set([...(l.toIds || []), ...(await ids('person', toNames))])];
     if (use('place')) l.placeId = await resolveName('place', val('place'));
@@ -1416,22 +1944,71 @@ function reviewSuggestions(l, s, done) {
 // ---------------------------------------------------------------------------
 function viewPeople(main) {
   const people = [...S.people.values()].sort((a, b) => naturalCompare(a.name, b.name));
+  const counts = new Map(people.map(p => [p.id, lettersForPerson(p.id)]));
+  const total = id => { const r = counts.get(id); return r.wrote.length + r.received.length + r.mentioned.length; };
+  const notSame = new Set(S.settings.notSamePeople || []);
+  const dups = possibleDuplicates(people, notSame);
+  const unused = people.filter(p => !total(p.id));
+  const removable = unused.filter(onlyAName);
   main.innerHTML = `
     <div class="page-head"><h1>People <span class="count">${people.length}</span></h1><button class="btn primary" id="add-person">+ Add a person</button></div>
-    <p class="muted">Everyone who wrote, received or is mentioned in a letter. People are added automatically when you fill in a letter's details.</p>
+    <p class="muted">Everyone who wrote, received or is mentioned in a letter. People are added when you fill in a letter's details: choose them from the list as you type, so each person is only listed once. ${infoBtn('people')}</p>
+    ${dups.length ? `<section class="banner warn dups"><strong>Possibly the same person listed twice (${dups.length})</strong>
+      <p class="small">Check each pair. If they are one person, merge them: every letter then points to the one you keep. If they are different people who share a name, say so and they won't be shown here again.</p>
+      <ul class="plain-list">${dups.map((d, i) => `<li data-dup="${i}"><span><a href="#/person/${d.a.id}">${esc(d.a.name)}</a> <span class="muted small">(${esc(personDetails(d.a) || 'no details')}, ${lettersWord(total(d.a.id))})</span> and <a href="#/person/${d.b.id}">${esc(d.b.name)}</a> <span class="muted small">(${esc(personDetails(d.b) || 'no details')}, ${lettersWord(total(d.b.id))})</span>${d.kind === 'same' ? ' <span class="badge">same name</span>' : ''}</span>
+        <span class="row"><button class="btn small" data-merge="${i}">Merge…</button><button class="btn small" data-diff="${i}">Different people</button></span></li>`).join('')}</ul></section>` : ''}
     ${people.length ? `<input type="search" id="pq" placeholder="Find a person…" aria-label="Find a person">
     <table class="table" id="ptable"><thead><tr><th>Name</th><th>Relationship</th><th>Service details</th><th class="num">Wrote</th><th class="num">Received</th><th class="num">Mentioned in</th></tr></thead><tbody>
-      ${people.map(p => { const r = lettersForPerson(p.id); return `<tr data-name="${esc((p.name + ' ' + (p.aka || '')).toLowerCase())}"><td><a href="#/person/${p.id}">${esc(p.name)}</a>${p.aka ? ` <span class="muted small">(${esc(p.aka)})</span>` : ''}</td><td>${esc(p.relationship || '')}</td><td>${esc([p.rank, p.serviceNumber, p.unit].filter(Boolean).join(', '))}</td><td class="num">${r.wrote.length}</td><td class="num">${r.received.length}</td><td class="num">${r.mentioned.length}</td></tr>`; }).join('')}
-    </tbody></table>` : '<p class="empty">No people yet.</p>'}`;
+      ${people.map(p => { const r = counts.get(p.id); return `<tr data-name="${esc((p.name + ' ' + (p.aka || '')).toLowerCase())}"><td><a href="#/person/${p.id}">${esc(p.name)}</a>${p.aka ? ` <span class="muted small">(${esc(p.aka)})</span>` : ''}${p.living ? ' <span class="badge">living</span>' : ''}${total(p.id) ? '' : ' <span class="badge muted-badge">in no letters</span>'}</td><td>${esc(p.relationship || '')}${p.lifeDates ? ` <span class="muted small">${esc(p.lifeDates)}</span>` : ''}</td><td>${esc([p.rank, p.serviceNumber, p.unit].filter(Boolean).join(', '))}</td><td class="num">${r.wrote.length}</td><td class="num">${r.received.length}</td><td class="num">${r.mentioned.length}</td></tr>`; }).join('')}
+    </tbody></table>` : '<p class="empty">No people yet.</p>'}
+    ${unused.length ? `<section class="panel unused"><h2>In no letters <span class="count">${unused.length}</span> ${infoBtn('unusedPeople')}</h2>
+      <p class="muted small">These people aren't the writer, a recipient or mentioned in any letter, usually because a name was mistyped and then corrected, or a letter was deleted.</p>
+      ${removable.length ? `<p>${removable.length === unused.length ? 'None of them' : `${removable.length} of them`} ${removable.length === 1 ? 'has' : 'have'} anything but a name recorded. <button class="btn small" id="tidy-people">Remove ${removable.length === 1 ? 'this person' : `these ${removable.length} people`}</button></p>
+        <p class="muted small">${removable.map(p => esc(p.name)).join(', ')}</p>` : ''}
+      ${unused.length > removable.length ? `<p class="muted small">Kept because you've added details to them: ${unused.filter(p => !onlyAName(p)).map(p => `<a href="#/person/${p.id}">${esc(p.name)}</a>`).join(', ')}. Delete them from their own page if they aren't needed.</p>` : ''}
+    </section>` : ''}`;
   main.querySelector('#add-person').onclick = async () => {
     const name = await promptBox('Name of the person', '', 'e.g. Arthur Smith');
     if (!name) return;
-    const id = await resolveName('person', name);
+    if (isFamilyWord(name)) { toast('Please use their real name, e.g. “Mary Hughes”, so they can be told apart from others.', 'error', 6000); return; }
+    const had = new Set(S.people.keys());
+    const id = await choosePerson(name);
+    if (!id) return;
+    if (had.has(id)) toast(`${personName(id)} is already in the archive.`, 'info', 3500);
     location.hash = `#/person/${id}`;
   };
   main.querySelector('#pq')?.addEventListener('input', e => {
     const q = e.target.value.toLowerCase();
     main.querySelectorAll('#ptable tbody tr').forEach(tr => { tr.hidden = !tr.dataset.name.includes(q); });
+  });
+  main.querySelectorAll('[data-diff]').forEach(b => b.onclick = async () => {
+    const d = dups[Number(b.dataset.diff)];
+    S.settings.notSamePeople = [...new Set([...(S.settings.notSamePeople || []), pairKey(d.a.id, d.b.id)])];
+    await saveSettings();
+    toast(`Noted: ${d.a.name} and ${d.b.name} are different people.${normName(d.a.name) === normName(d.b.name) ? ' Adding dates or a relationship to each helps tell them apart in letters.' : ''}`, 'success', 6000);
+    viewPeople(main);
+  });
+  main.querySelectorAll('[data-merge]').forEach(b => b.onclick = () => {
+    const d = dups[Number(b.dataset.merge)];
+    const opt = (keep, drop) => `<button type="button" class="pick-person" data-keep="${keep.id}">Keep <strong>${esc(keep.name)}</strong>, and add ${esc(drop.name)}'s letters and details to them
+      <span class="muted small pk-sub">${esc(personDetails(keep) || 'no details yet')} · ${lettersWord(total(keep.id))}</span></button>`;
+    const m = modal(`<h2>Merge two people</h2>
+      <p class="muted">Every letter that names either of them will point to the one you keep. The other name is kept as an “also known as”, and their details are added where the kept person's are empty.</p>
+      <div class="pick-list">${opt(d.a, d.b)}${opt(d.b, d.a)}</div>
+      <div class="modal-actions"><button class="btn" data-close>Cancel</button></div>`);
+    m.el.querySelectorAll('[data-keep]').forEach(x => x.onclick = async () => {
+      const into = x.dataset.keep === d.a.id ? d.a : d.b, from = into === d.a ? d.b : d.a;
+      m.close();
+      await mergePeople(from, into);
+      toast(`Merged into ${into.name}.`, 'success');
+      viewPeople(main);
+    });
+  });
+  main.querySelector('#tidy-people')?.addEventListener('click', async () => {
+    if (!await confirmBox(`Remove ${removable.length === 1 ? removable[0].name : `these ${removable.length} people`} from the people list? They aren't in any letter and have nothing else recorded.`, { ok: 'Remove' })) return;
+    await saveMany(removable.map(p => ({ store: 'people', deleteId: p.id })));
+    toast('Removed.', 'success');
+    viewPeople(main);
   });
 }
 
@@ -1460,10 +2037,10 @@ function correspondents(id) {
 function promptBox(label, value = '', placeholder = '') {
   return new Promise(resolve => {
     const m = modal(`<form><label>${esc(label)}<input id="pv" value="${esc(value)}" placeholder="${esc(placeholder)}" required></label>
-      <div class="modal-actions"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">OK</button></div></form>`);
+      <div class="modal-actions"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary">OK</button></div></form>`, { onClose: () => resolve('') });
     const input = m.el.querySelector('#pv');
     setTimeout(() => input.focus(), 20);
-    m.el.querySelector('form').onsubmit = e => { e.preventDefault(); m.close(); resolve(input.value.trim()); };
+    m.el.querySelector('form').onsubmit = e => { e.preventDefault(); resolve(input.value.trim()); m.close(); };
     m.el.querySelector('[data-close]').addEventListener('click', () => resolve(''));
   });
 }
@@ -1473,8 +2050,12 @@ function viewPerson(main, id) {
   if (!p) { main.innerHTML = '<p>Person not found. <a href="#/people">Back to people</a></p>'; return; }
   const r = lettersForPerson(id);
   const others = [...S.people.values()].filter(x => x.id !== id).sort((a, b) => naturalCompare(a.name, b.name));
+  const namesakes = others.filter(o => normName(o.name) === normName(p.name) && !(S.settings.notSamePeople || []).includes(pairKey(o.id, p.id)));
+  const twins = others.filter(o => normName(o.name) === normName(p.name));
   main.innerHTML = `
     <a href="#/people" class="btn link">‹ All people</a>
+    ${twins.length ? `<div class="banner ${namesakes.length ? 'warn' : 'info'}"><strong>${twins.length === 1 ? 'Someone else has' : `${twins.length} others have`} the same name:</strong> ${twins.map(o => `<a href="#/person/${o.id}">${esc(o.name)}</a> <span class="muted small">(${esc(personDetails(o) || 'no details')}, ${lettersWord(personCount(o.id))})</span>`).join('; ')}.
+      ${namesakes.length ? 'If they are the same person, merge them below. If not, add dates or a relationship to each, so the right one is easy to pick in a letter.' : 'Marked as different people. Dates or a relationship on each help you pick the right one in a letter.'}</div>` : ''}
     <div class="two-col">
       <section class="panel">
         <div class="person-head">
@@ -1482,16 +2063,17 @@ function viewPerson(main, id) {
             <label class="btn small"><input type="file" id="p-photo" accept="image/*" hidden>${p.photoFile ? 'Change photo' : 'Add a photo'}</label></div>
           <h1 id="pn">${esc(p.name)}</h1>
         </div>
-        <label>Name<input id="p-name" value="${esc(p.name)}"></label>
-        <label>Also known as <span class="muted">(nicknames, maiden name; separate with commas)</span><input id="p-aka" value="${esc(p.aka || '')}"></label>
-        <label>Relationship to the family<input id="p-relationship" value="${esc(p.relationship || '')}" placeholder="e.g. great-grandfather, Mum's cousin"></label>
+        <label>Name ${infoBtn('pName')}<input id="p-name" value="${esc(p.name)}"></label>
+        <label>Also known as <span class="muted">(nicknames, maiden or married name, initials as used on envelopes; separate with commas)</span> ${infoBtn('pAka')}<input id="p-aka" value="${esc(p.aka || '')}" placeholder="e.g. Bert, A. Hughes, née Walker"></label>
+        <label>Relationship to the family ${infoBtn('pRelationship')}<input id="p-relationship" value="${esc(p.relationship || '')}" placeholder="e.g. Katy's great-grandfather; Bert's wife"></label>
         <div class="grid2">
-          <label>Rank<input id="p-rank" value="${esc(p.rank || '')}" placeholder="e.g. Corporal"></label>
-          <label>Service number<input id="p-serviceNumber" value="${esc(p.serviceNumber || '')}"></label>
+          <label>Rank ${infoBtn('pRank')}<input id="p-rank" value="${esc(p.rank || '')}" placeholder="e.g. Corporal"></label>
+          <label>Service number ${infoBtn('pServiceNumber')}<input id="p-serviceNumber" value="${esc(p.serviceNumber || '')}"></label>
         </div>
-        <label>Unit, regiment or ship<input id="p-unit" value="${esc(p.unit || '')}" placeholder="e.g. 2nd Bn Royal Norfolk Regiment"></label>
-        <label>Born / died<input id="p-lifeDates" value="${esc(p.lifeDates || '')}" placeholder="e.g. 1915–1987"></label>
-        <h2>Addresses over time</h2>
+        <label>Unit, regiment or ship ${infoBtn('pUnit')}<input id="p-unit" value="${esc(p.unit || '')}" placeholder="e.g. 2nd Bn Royal Norfolk Regiment"></label>
+        <label>Born / died ${infoBtn('pLifeDates')}<input id="p-lifeDates" value="${esc(p.lifeDates || '')}" placeholder="e.g. 1915–1987"></label>
+        <label class="inline living"><input type="checkbox" id="p-living" ${p.living ? 'checked' : ''}> Living: keep their own details private ${infoBtn('pLiving')}</label>
+        <h2>Addresses over time ${infoBtn('pAddresses')}</h2>
         <p class="muted small">Where they lived or served, with dates. When a letter from or to them is dated, the address box suggests the right one.</p>
         <div id="p-addresses"></div>
         <label>Notes<textarea id="p-notes" rows="6">${esc(p.notes || '')}</textarea></label>
@@ -1503,7 +2085,7 @@ function viewPerson(main, id) {
         <div id="p-todo"></div>
         <details class="danger-zone"><summary>Merge or delete</summary>
           <p class="muted small">If this person was added twice under different spellings, merge them. Every letter will point to the person you choose, and this name is kept as an “also known as”.</p>
-          <div class="row"><select id="merge-into"><option value="">Merge into…</option>${others.map(o => `<option value="${o.id}">${esc(o.name)}</option>`).join('')}</select><button class="btn" id="merge">Merge</button></div>
+          <div class="row"><select id="merge-into"><option value="">Merge into…</option>${others.map(o => `<option value="${o.id}">${esc(o.name)}${personDetails(o) ? ` (${esc(personDetails(o))})` : ''}</option>`).join('')}</select><button class="btn" id="merge">Merge</button></div>
           <button class="btn danger-outline" id="p-del">Delete this person</button>
         </details>
       </section>
@@ -1524,6 +2106,7 @@ function viewPerson(main, id) {
       if (k === 'name') main.querySelector('#pn').textContent = p.name;
     });
   }
+  main.querySelector('#p-living').onchange = e => { p.living = e.target.checked; persist(); };
   main.querySelectorAll('[data-rl]').forEach(a => a.onclick = e => { e.preventDefault(); D['app:openExternal'](RESEARCH_LINKS[Number(a.dataset.rl)].url(p)); });
   main.querySelector('#p-photo').onchange = async e => {
     const f = e.target.files[0];
@@ -1577,31 +2160,15 @@ function viewPerson(main, id) {
     const into = S.people.get(main.querySelector('#merge-into').value);
     if (!into) return;
     if (!await confirmBox(`Merge “${p.name}” into “${into.name}”? All letters will then refer to ${into.name}.`, { ok: 'Merge' })) return;
-    const swap = x => (x === p.id ? into.id : x);
-    const ops = [];
-    for (const l of S.letters.values()) {
-      const before = JSON.stringify([l.fromId, l.toIds, l.peopleIds]);
-      l.fromId = swap(l.fromId);
-      l.toIds = [...new Set((l.toIds || []).map(swap))];
-      l.peopleIds = [...new Set((l.peopleIds || []).map(swap))].filter(x => x !== l.fromId);
-      if (JSON.stringify([l.fromId, l.toIds, l.peopleIds]) !== before) ops.push({ store: 'letters', value: l });
-    }
-    into.aka = [...new Set([...(into.aka || '').split(',').map(s => s.trim()).filter(Boolean), p.name, ...(p.aka || '').split(',').map(s => s.trim()).filter(Boolean)])].join(', ');
-    for (const k of ['relationship', 'rank', 'serviceNumber', 'unit', 'lifeDates']) if (!into[k] && p[k]) into[k] = p[k];
-    if (p.notes) into.notes = [into.notes, p.notes].filter(Boolean).join('\n\n');
-    if ((p.addresses || []).length) into.addresses = [...(into.addresses || []), ...p.addresses];
-    if ((p.todo || []).length) into.todo = [...(into.todo || []), ...p.todo];
-    if (p.photoFile && !into.photoFile) { into.photoFile = p.photoFile; into.photoSha256 = p.photoSha256; into.photoSize = p.photoSize; }
-    ops.push({ store: 'people', value: into }, { store: 'people', deleteId: p.id });
     persist.cancel?.();
     cleanup = null;
-    await saveMany(ops);
+    await mergePeople(p, into);
     toast('Merged.', 'success');
     location.hash = `#/person/${into.id}`;
   };
   main.querySelector('#p-del').onclick = async () => {
     const n = r.wrote.length + r.received.length + r.mentioned.length;
-    if (!await confirmBox(n ? `${p.name} appears in ${n} letter(s). Delete them from those letters and from the people list?` : `Delete ${p.name}?`, { ok: 'Delete', danger: true })) return;
+    if (!await confirmBox(n ? `${p.name} appears in ${n} letter(s). Deleting removes them from those letters too. If they were added twice under different spellings, use Merge instead, which keeps the letters linked. Delete anyway?` : `Delete ${p.name}?`, { ok: 'Delete', danger: true })) return;
     const ops = [];
     for (const l of S.letters.values()) {
       if (l.fromId === p.id || (l.toIds || []).includes(p.id) || (l.peopleIds || []).includes(p.id)) {
@@ -1715,6 +2282,7 @@ function placeField(el, { placeId, placeholder, onPick }) {
         <div class="pf-foot">${note}<button type="button" class="btn link small" data-plain>Use “${esc(q)}” without a map position</button>
         <button type="button" class="btn link small" data-ai>Ask the AI where this is</button></div>`;
       list.hidden = false;
+      list._pos = () => floatBelow(list, input); list._pos();
       list.querySelectorAll('[data-id]').forEach(b => b.onmousedown = e => { e.preventDefault(); pick(b.dataset.id); });
       list.querySelectorAll('[data-geo]').forEach(b => b.onmousedown = async e => {
         e.preventDefault();
@@ -2075,13 +2643,13 @@ const shareable = () => sortedLetters().filter(l => !l.private);
 let exportNotes = false;
 
 function lettersCsv() {
-  const head = ['Reference', 'Title', 'Type', 'Group', 'Date written', 'Date (sortable)', 'Earliest date', 'Latest date', 'Date evidence', 'Postmark', 'FPO/APO', 'From', 'To', 'Written from', 'Sent to',
+  const head = ['Reference', 'Title', 'Type', 'Date written', 'Date (sortable)', 'Earliest date', 'Latest date', 'Date evidence', 'Postmark', 'FPO/APO', 'From', 'To', 'Written from', 'Sent to',
     "Sender's address as written", "Recipient's address as written", "Writer's letter number", 'Replies to', 'Summary', 'People mentioned', 'Places mentioned', 'Tags',
     'Censor stamp', 'Censor number', "Censor's signature", 'Passages censored', 'Where the original is kept', 'Where it came from', 'Condition', 'Enclosures', 'Copyright holder', 'Permission', ...(exportNotes ? ['Notes'] : []), 'Pages', 'Pages checked', 'Transcription'];
   const rows = shareable().map(l => {
     const pr = letterProgress(l);
-    return [l.ref, l.title, l.type, l.series, l.dateText || formatDate(l.date, l.dateApprox), l.date, l.dateEarliestText, l.dateLatestText, l.dateEvidence, l.postmark, l.fpo,
-      personName(l.fromId), (l.toIds || []).map(personName).join('; '), placeName(l.placeId), placeName(l.toPlaceId), l.fromAddress, l.toAddress, l.letterNumber,
+    return [l.ref, l.title, l.type, l.dateText || formatDate(l.date, l.dateApprox), l.date, l.dateEarliestText, l.dateLatestText, l.dateEvidence, l.postmark, l.fpo,
+      personName(l.fromId), (l.toIds || []).map(personName).join('; '), placeName(l.placeId), placeName(l.toPlaceId), shareFromAddress(l), shareToAddress(l), l.letterNumber,
       S.letters.get(l.repliesTo)?.ref || l.repliesToNote, l.summary, (l.peopleIds || []).map(personName).join('; '), (l.placeIds || []).map(placeName).join('; '),
       (l.tags || []).join('; '), l.censor, l.censorNumber, l.censorSignature, l.censoredPassages ? 'yes' : '', l.physicalLocation, l.provenance, l.condition, l.enclosures, l.rightsHolder, l.permission, ...(exportNotes ? [l.notes] : []),
       pr.total, pr.checked, publicText(letterText(l))];
@@ -2093,6 +2661,8 @@ function peopleCsv() {
   const refs = list => list.filter(l => !l.private).map(l => l.ref).join('; ');
   const rows = [...S.people.values()].sort((a, b) => naturalCompare(a.name, b.name)).map(p => {
     const r = lettersForPerson(p.id);
+    // A living person's own details stay private: only their name and how they are related.
+    if (p.living) return [p.name, '', p.relationship, '', '', '', 'living', '', ...(exportNotes ? [''] : []), refs(r.wrote), refs(r.received), refs(r.mentioned)];
     return [p.name, p.aka, p.relationship, p.rank, p.serviceNumber, p.unit, p.lifeDates, (p.addresses || []).map(a => [a.address, [a.fromText, a.toText].filter(Boolean).join('–')].filter(Boolean).join(' ')).join('; '),
       ...(exportNotes ? [p.notes] : []), refs(r.wrote), refs(r.received), refs(r.mentioned)];
   });
@@ -2107,8 +2677,16 @@ function allText() {
   }).join('\n\n==========================================\n\n');
 }
 
+// "Side 2", "Envelope front"…: sides are numbered among the letter's sides only.
 function sideLabel(p, i) {
-  return p.side === 'env-front' ? 'Envelope (front)' : p.side === 'env-back' ? 'Envelope (back)' : p.side === 'enclosure' ? 'Enclosure' : `Page ${i + 1}`;
+  if (p.side === 'env-front') return 'Envelope front';
+  if (p.side === 'env-back') return 'Envelope back';
+  if (p.side === 'enclosure') return 'Enclosure';
+  if (p.side === 'picture') return 'Picture side';
+  const l = S.letters.get(p.letterId);
+  const sides = l ? pagesOf(l).filter(x => (x.side || 'page') === 'page') : [];
+  const n = sides.indexOf(p) + 1;
+  return `Side ${n || i + 1}`;
 }
 
 async function saveExport(name, text, bytes) {
@@ -2259,7 +2837,7 @@ function letterMeta(l) {
     ['Date', l.dateText || formatDate(l.date, l.dateApprox) || (l.dateEarliest ? `between ${formatDate(l.dateEarliest)} and ${formatDate(l.dateLatest) || '?'}` : '')],
     ['From', personName(l.fromId)], ['To', (l.toIds || []).map(personName).join(', ')],
     ['Written from', placeName(l.placeId)], ['Sent to', placeName(l.toPlaceId)],
-    ["Sender's address", l.fromAddress], ["Recipient's address", l.toAddress],
+    ["Sender's address", shareFromAddress(l)], ["Recipient's address", shareToAddress(l)],
     ['Type', l.type], ['Postmark', l.postmark], ['FPO/APO', l.fpo], ['Censor', [l.censor, l.censorNumber && 'No. ' + l.censorNumber].filter(Boolean).join(' ')],
     ['Where it came from', l.provenance],
     ['People mentioned', (l.peopleIds || []).map(personName).join(', ')], ['Places mentioned', (l.placeIds || []).map(placeName).join(', ')], ['Tags', (l.tags || []).join(', ')],
@@ -2290,7 +2868,7 @@ async function viewPrint(main, _id, params) {
         <table class="b-meta">${letterMeta(l).map(([k, v]) => `<tr><th>${k}</th><td>${esc(v)}</td></tr>`).join('')}</table>
         ${l.summary ? `<p class="b-summary">${esc(l.summary)}</p>` : ''}
         ${pagesOf(l).map((p, i) => `<div class="b-page ${showScan(p) ? '' : 'noscan'}">
-          ${showScan(p) ? `<div class="b-scan"><img data-page="${p.id}" alt="Page ${i + 1}"></div>` : ''}
+          ${showScan(p) ? `<div class="b-scan"><img data-page="${p.id}" alt="${esc(sideLabel(p, i))}"></div>` : ''}
           <div class="b-text"><h3>${sideLabel(p, i)}${p.status !== 'checked' ? ` <span class="muted small">(${esc(STATUS[p.status || 'none'].short.toLowerCase())})</span>` : checkedNote(p)}</h3><pre>${esc(publicText(p.transcription) || '[not yet transcribed]')}</pre></div>
         </div>`).join('')}
         ${notes && l.notes ? `<p class="b-notes"><strong>Notes:</strong> ${esc(l.notes)}</p>` : ''}
@@ -2344,6 +2922,15 @@ async function viewSettings(main) {
       <p>The AI reading uses Claude, made by Anthropic. You need your own API key, and you pay Anthropic directly for what you use (roughly 1 to 4p a page). Typing letters yourself needs no key.</p>
       <label>Claude API key<div class="row"><input type="password" id="s-key" value="${esc(s.apiKey || '')}" placeholder="sk-ant-…" autocomplete="off"><button class="btn" id="s-show">Show</button><button class="btn" id="s-test">Test</button></div></label>
       <p class="muted small" id="s-test-msg">The key is kept encrypted by Windows for your user account, and sent only to Anthropic. It is not in the archive folder or the backups.</p>
+      <details class="sub key-help" ${s.apiKey ? '' : 'open'}><summary>How to get a key (about five minutes)</summary>
+        <ol>
+          <li>Go to <a href="#" data-ext="https://platform.claude.com">platform.claude.com</a> (the Claude Console, which is separate from the Claude chat app) and create an account with your email address.</li>
+          <li>Open <strong>Billing</strong> and click <strong>Buy credits</strong>. It works like a pay-as-you-go phone: you pay in advance, and the AI stops when the credit runs out, so it can never cost more than you put in. Start small: $10 (about £8) covers roughly 200 to 400 pages. Leave automatic top-up switched off.</li>
+          <li>Open <strong>Settings › API keys</strong> and click <strong>Create key</strong>. Name it “Wartime Letters”, then copy the key. It starts <code>sk-ant-</code> and is only shown once.</li>
+          <li>Paste it in the box above and click <strong>Test</strong>.</li>
+        </ol>
+        <p class="muted small">Keep the key private, like a password. If you think someone else has it, delete it in the Console and make a new one.</p>
+      </details>
       <label>Model<select id="s-model">${MODELS.map(m => `<option value="${m.id}" ${m.id === (s.model || DEFAULT_MODEL) ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
       <label>Notes for the AI <span class="muted">(optional)</span><textarea id="s-extra" rows="4" placeholder="e.g. Most letters are from Albert Hughes, a sapper in the Royal Engineers, to his wife Edna in Leeds. He signs off “Bert” and calls his son “the nipper”.">${esc(s.extraInstructions || '')}</textarea></label>
       <p class="muted small">These notes are sent with every page and help the AI read names and family words correctly.</p>
@@ -2372,7 +2959,9 @@ async function viewSettings(main) {
       <button class="btn" id="s-switch">Open a different archive…</button>
       <h3>Scans waiting to be added</h3>
       <p>New scans go in <code>${esc(st.scansInbox || '')}</code> <button class="btn link small" id="s-inbox-open">Open folder</button> <button class="btn small" id="s-inbox-change">Change…</button></p>
-      <p class="muted small">Save scans there from the scanner (or a phone app saving to OneDrive). <em>Add letters › Choose from “Letter scans to add”</em> opens it, and moves scans into its <em>Already added</em> folder once they're in the archive.</p>
+      ${st.inboxPhonePath ? `<p class="muted small">From a phone: in the OneDrive app, open <em>${esc(st.inboxPhonePath)}</em> and upload the photos.</p>`
+        : `<p class="small warn-text">This folder isn't in OneDrive, so photos can't be uploaded to it from a phone.${st.hasOneDrive ? ' Choose a folder inside OneDrive with “Change…” to make that possible.' : ''}</p>`}
+      <p class="muted small">Save scans there from the scanner (or a phone app saving to OneDrive), one letter at a time. The program notices new scans and offers to add them as a letter. Once a letter is added, its scans are moved into the archive (each copy is checked first, and the scans removed from here go to the Recycle Bin).</p>
       <p class="muted small">Version ${esc(st.version || APP_VERSION)}.</p>
     </section>`;
   const key = main.querySelector('#s-key');
@@ -2525,17 +3114,18 @@ function viewHelp(main) {
     <section class="panel prose">
       <h2>The usual routine</h2>
       <ol>
-        <li><strong>Scan</strong> each page, and both sides of the envelope, with a scanner or a phone scanning app (see <em>How to scan</em> below).</li>
-        <li><strong>Add letters</strong> on the Letters page. Choose whether the photos are one letter or several.</li>
+        <li><strong>Photograph one letter</strong>: every side, then both sides of the envelope, into <em>Letter scans to add</em> (see <em>How to photograph or scan</em> below).</li>
+        <li><strong>Add it</strong>: the program notices the new scans and offers to add them as a letter (or click <em>+ Add a letter</em>). Say what each scan shows, then add it. Its scans move into the archive. Then scan the next letter.</li>
         <li><strong>Open a letter.</strong> The scan is on the left; zoom with the mouse wheel or the + and − buttons, drag to move, and use Contrast for faint pencil.</li>
-        <li><strong>Transcribe</strong> on the right. Type it yourself, or click <em>Read this page with AI</em> for a first draft. Always compare the draft with the scan and correct it.</li>
-        <li>When a page is right, click <strong>Mark page as checked</strong>.</li>
-        <li>Open <strong>Letter details</strong> to record who wrote it, to whom, when and where. <em>Suggest details</em> can fill these in from the transcription for you to accept.</li>
+        <li><strong>Transcribe</strong> on the right. Type it yourself, or click <em>Read this scan with AI</em> for a first draft. Always compare the draft with the scan and correct it.</li>
+        <li>When a side is right, click <strong>Mark as checked</strong>. Transcribe whenever suits you: one letter now, or many later. <em>✨ AI drafts…</em> on the Letters page drafts every scan not started yet, after showing what it will cost.</li>
+        <li>Open <strong>Letter details</strong> to record who wrote it, to whom, when and where. Choose people from the list as you type, so each person is only listed once. <em>Suggest details</em> can fill these in from the transcription for you to accept.</li>
+        <li>Click any little <strong>i</strong> beside a box for a short explanation of what it is for.</li>
         <li>Use <strong>People</strong>, <strong>Places &amp; map</strong> and <strong>Timeline</strong> to explore the collection.</li>
         <li><strong>Backups happen by themselves</strong> once a day and when you close the program. Plug in a USB stick once a month and use <em>Back up to a USB stick</em> on the Export &amp; backup page.</li>
       </ol>
-      <h2>How to scan</h2>
-      ${SCAN_TIPS}
+      <h2>How to photograph or scan</h2>
+      ${scanTips()}
       <h2>Transcription conventions</h2>
       <ul>
         <li>Keep the writer's spelling and punctuation. Don't correct it.</li>
@@ -2548,9 +3138,9 @@ function viewHelp(main) {
       <h2>Where everything is kept</h2>
       <p>Everything is in the archive folder (see Settings): the scans in <code>originals</code>, one folder per letter, and the catalogue in <code>catalogue.sqlite</code>. Please don’t rename or move files in there by hand; change a letter’s reference number in the program and its files are renamed to match.</p>
       <h2>Keyboard tips</h2>
-      <ul><li>Click the scan, then use + and − to zoom and the arrow keys to move around.</li><li>In name and tag boxes, press Enter after each one.</li></ul>
+      <ul><li>Click the scan, then use + and − to zoom and the arrow keys to move around.</li><li>In name boxes, use the arrow keys and Enter to choose from the list. In tag boxes, press Enter after each one.</li></ul>
       <h2>Checking</h2>
-      <p>When a page has been compared with the scan line by line, click <strong>Mark page as checked</strong>. The program records your initials and the date. A second careful read-through, ideally by someone else, catches the slips the first one misses.</p>
+      <p>When a side has been compared with the scan line by line, click <strong>Mark as checked</strong>. The program records your initials and the date. A second careful read-through, ideally by someone else, catches the slips the first one misses.</p>
       <p class="muted">Version ${APP_VERSION}. The user guide has more detail: use <em>Open the user guide</em> at the top of this page. A copy is also kept in your Wartime Letters folder.</p>
     </section>`;
   main.querySelector('#open-guide').onclick = async () => {
@@ -2592,6 +3182,13 @@ function updateText(u) {
 async function start() {
   shell();
   await refreshStatus();
+  D.on('files:inbox', ({ count }) => {
+    const before = S.inboxCount || 0;
+    S.inboxCount = count; drawInboxChip();
+    if (currentView === 'letters' && !document.querySelector('.modal-backdrop')) route();
+    if (count > before && !document.querySelector('.modal-backdrop')) toast(`${count} new scan${count === 1 ? '' : 's'} in “Letter scans to add”. Click “${count} new scan${count === 1 ? '' : 's'}” at the top to add ${count === 1 ? 'it' : 'them'} as a letter.`, 'info', 7000);
+  });
+  D['files:inboxCount']?.().then(n => { S.inboxCount = n; drawInboxChip(); if (n && currentView === 'letters') route(); }).catch(() => {});
   D.on('backup:state', st => { if (st.status) S.status = st.status; else S.status.backupRunning = st.running; drawBackupChip(); });
   D.on('files:problems', () => refreshStatus().then(() => { if (currentView === 'letters') route(); }));
   D.on('app:update', u => { S.status.update = u; drawUpdateBar(u); const el = document.getElementById('s-upd'); if (el) el.innerHTML = updateText(u); });
@@ -2612,9 +3209,24 @@ async function start() {
     document.getElementById('main').innerHTML = `<div class="banner error"><strong>The archive could not open.</strong> ${esc(e.message)}<br><a href="#/setup?switch=1">Choose the archive folder again</a></div>`;
     return;
   }
+  await keepOldGroups();
   drawBackupChip();
   route();
   oneDriveNote();
+}
+
+// Version 2.2 had a "Group" box, which 2.3 no longer shows. Anything typed there is kept
+// as a tag, so it can still be found and filtered on.
+async function keepOldGroups() {
+  const ops = [];
+  for (const l of S.letters.values()) {
+    const g = String(l.series || '').trim();
+    if (!g) continue;
+    l.tags = [...new Set([...(l.tags || []), g])];
+    delete l.series;
+    ops.push({ store: 'letters', value: l });
+  }
+  if (ops.length) await saveMany(ops).catch(() => {});
 }
 
 start();

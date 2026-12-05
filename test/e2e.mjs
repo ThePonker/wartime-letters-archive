@@ -1,7 +1,7 @@
 // End-to-end test of the desktop program, driving the real Electron app.
 import { createRequire } from 'module';
 import { resolve, join } from 'path';
-import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync } from 'fs';
+import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync, utimesSync } from 'fs';
 const require = createRequire(import.meta.url);
 const { _electron: electron, chromium } = require('playwright');
 const UTIF = require('utif');
@@ -46,6 +46,7 @@ writeFileSync(GEO, JSON.stringify({
   etaples: [res('Etaples, Pas-de-Calais, France', 50.51, 1.64, 'Etaples', 'France')],
 }));
 const aiBodies = [];
+const TEST_TRASH = () => { const d = join(INBOX, 'Removed after adding'); return existsSync(d) ? readdirSync(d).length : 0; };
 
 const ARCH = join(TMP, 'Documents', 'Wartime Letters', 'Archive');
 const BACK = join(TMP, 'OneDrive', 'Wartime Letters', 'Backups'); // Documents isn't in OneDrive here, so backups go to OneDrive
@@ -90,8 +91,11 @@ await page.screenshot({ path: SHOTS + '/01-setup.png' });
 await page.click('#su-new');
 await page.waitForSelector('text=This is where your letters will live');
 check(existsSync(join(ARCH, 'catalogue.sqlite')) && existsSync(join(ARCH, 'README.txt')), 'archive folder created with catalogue and README');
-const INBOX = join(TMP, 'Documents', 'Wartime Letters', 'Letter scans to add');
-check(existsSync(join(INBOX, 'Read me.txt')), '“Letter scans to add” folder made inside Wartime Letters, next to the archive');
+// Documents isn't in OneDrive here, so "Letter scans to add" goes in OneDrive, where a phone can reach it
+const INBOX = join(TMP, 'OneDrive', 'Wartime Letters', 'Letter scans to add');
+check(existsSync(join(INBOX, 'Read me.txt')), '“Letter scans to add” made in OneDrive when the archive is not, so photos can be uploaded from a phone');
+check(readFileSync(join(INBOX, 'Read me.txt'), 'utf8').includes('open Wartime Letters > Letter scans to add'), 'its Read me says where to find it in the OneDrive app');
+check(!existsSync(join(TMP, 'Documents', 'Wartime Letters', 'Letter scans to add')), 'no second, unreachable “Letter scans to add” next to the archive');
 const GUIDE = join(TMP, 'Documents', 'Wartime Letters', 'Wartime Letters Archive - User Guide.pdf');
 check(existsSync(GUIDE) && readFileSync(GUIDE).subarray(0, 4).toString() === '%PDF', 'user guide copied into the Wartime Letters folder');
 await app.evaluate(({ shell }) => { globalThis.__opened = []; shell.openPath = async p => { globalThis.__opened.push(p); return ''; }; });
@@ -112,37 +116,62 @@ check(await page.locator('#update-bar').count() === 0 && (await page.textContent
 await page.evaluate(() => { location.hash = '#/letters'; });
 await page.waitForSelector('#add-letters');
 
-// ================= Import and naming =================
+// ================= Adding letters, one at a time =================
 await page.click('#add-letters');
-await page.setInputFiles('#file', [join(FIX, 'Letter1-1.jpg'), join(FIX, 'Letter1-2.jpg'), join(FIX, 'Letter2-1.png')]);
-await page.check('input[name=mode][value=name]');
+await page.setInputFiles('#file', [join(FIX, 'Letter1-1.jpg'), join(FIX, 'Letter1-2.jpg')]);
+await page.waitForSelector('.ad-row >> nth=1');
+check(JSON.stringify(await page.locator('.ad-name').allTextContents()) === '["Side 1","Side 2"]', 'scans are listed as Side 1, Side 2');
+check((await page.textContent('#go')).includes('L001') && (await page.textContent('#plan')).includes('2 sides'), 'the window says which letter it makes, and what it holds');
 await page.click('#go');
-await page.waitForSelector('.card');
-check(await page.locator('.card').count() === 2, 'two letters imported');
+await page.waitForSelector('.modal [data-next]');
+check((await page.textContent('.modal')).includes('L001 added'), 'after adding: “L001 added”, with Add the next letter');
+await page.click('[data-next]');
+await page.setInputFiles('#file', [join(FIX, 'Letter2-1.png')]);
+await page.waitForSelector('.ad-row');
+await page.selectOption('#ad-kind', 'Field Service Post Card (WW1)');
+await page.click('#go');
+await page.waitForSelector('.modal [data-list]');
+await page.click('[data-list]');
+await page.waitForSelector('.card >> nth=1');
+check(await page.locator('.card').count() === 2, 'two letters added, one at a time');
 const l1 = readdirSync(join(ARCH, 'originals', 'L001')).sort();
 check(JSON.stringify(l1) === JSON.stringify(['L001-p01.jpg', 'L001-p02.jpg']), 'scans named L001-p01.jpg, L001-p02.jpg: ' + l1.join(', '));
 check(existsSync(join(ARCH, 'originals', 'L002', 'L002-p01.png')), 'PNG kept as PNG for L002');
+check((await page.evaluate(() => window.desktop['db:getAll']('letters'))).find(l => l.ref === 'L002')?.type === 'Field Service Post Card (WW1)', '“What is it?” sets the letter type');
 await page.waitForFunction(() => [...document.querySelectorAll('.card img')].every(i => i.complete && i.naturalWidth > 0));
 check(true, 'thumbnails load from the archive folder');
 await page.screenshot({ path: SHOTS + '/02-list.png' });
+// The same scan again is pointed out
+await page.click('#add-letters');
+await page.setInputFiles('#file', [join(FIX, 'Letter1-2.jpg')]);
+await page.waitForSelector('.ad-row.dup', { timeout: 5000 }).catch(() => {});
+check((await page.textContent('.ad-dup').catch(() => '')).includes('L001'), 'a scan already in the archive is pointed out (L001, Side 2)');
+await page.click('.modal [data-close]');
 
-// Add pages to a letter straight after opening it, including a TIFF scan
+// Scans waiting in "Letter scans to add": the program notices them, adds them to a letter, then takes them out of the folder
 await page.click('.card >> nth=1');
 await page.waitForSelector('#add-pages');
-// (the two scans are waiting in "Letter scans to add")
-for (const f of ['Letter3-1.jpg', 'Letter2-3.tif']) writeFileSync(join(INBOX, f), readFileSync(join(FIX, f)));
-await app.evaluate(({ dialog }, files) => { dialog.showOpenDialog = async o => ({ canceled: false, filePaths: files, _start: o.defaultPath }); }, [join(INBOX, 'Letter3-1.jpg'), join(INBOX, 'Letter2-3.tif')]);
+for (const [k, f] of ['Letter3-1.jpg', 'Letter2-3.tif'].entries()) { writeFileSync(join(INBOX, f), readFileSync(join(FIX, f))); const t = new Date(Date.now() - 60000 + k * 5000); utimesSync(join(INBOX, f), t, t); } // scanned in this order
+await page.waitForSelector('#inbox-chip button', { timeout: 15000 }).catch(() => {});
+check((await page.textContent('#inbox-chip').catch(() => '')).includes('2 new scans'), 'new scans in “Letter scans to add” are noticed (2 new scans)');
 await page.click('#add-pages');
+writeFileSync(join(INBOX, 'Arriving.jpg'), readFileSync(join(FIX, 'Letter3-1.jpg')).subarray(0, 5000)); // still downloading from OneDrive
 await page.click('#from-inbox');
-await page.waitForSelector('.file-list li >> nth=1');
+await page.waitForSelector('.ad-row >> nth=1');
+await page.waitForTimeout(300);
+check(await page.locator('.ad-row').count() === 2 && await page.locator('#ad-arriving').count() === 1, 'a photo still arriving from OneDrive is left out, with a button to add it once it has arrived');
+rmSync(join(INBOX, 'Arriving.jpg'));
 await page.click('#go');
 await page.waitForFunction(() => document.querySelectorAll('.strip-item').length === 3, null, { timeout: 15000 }).catch(() => {});
-check(await page.locator('.strip-item').count() === 3, 'pages added to an open letter appear straight away');
+check(await page.locator('.strip-item').count() === 3, 'scans added to an open letter appear straight away');
 const l2files = readdirSync(join(ARCH, 'originals', 'L002'));
-const doneDirs = existsSync(join(INBOX, 'Already added')) ? readdirSync(join(INBOX, 'Already added')) : [];
-check(!existsSync(join(INBOX, 'Letter3-1.jpg')) && doneDirs.length === 1 && readdirSync(join(INBOX, 'Already added', doneDirs[0])).length === 2, 'scans added from “Letter scans to add” are moved into Already added, by date');
-check(l2files.includes('L002-p02.tif') && readdirSync(join(ARCH, 'working')).some(f => f.endsWith('.jpg')), 'TIFF scan kept as TIFF, with a viewing copy: ' + l2files.join(', '));
-await page.click('.strip-item >> nth=1');
+await page.waitForTimeout(600);
+check(!existsSync(join(INBOX, 'Letter3-1.jpg')) && !existsSync(join(INBOX, 'Letter2-3.tif')) && !existsSync(join(INBOX, 'Already added')), 'added scans are taken out of “Letter scans to add” once their archive copies are checked');
+check(TEST_TRASH() === 2, 'they go to the Recycle Bin (here: “Removed after adding”), never just deleted');
+check(l2files.includes('L002-p03.tif') && readdirSync(join(ARCH, 'working')).some(f => f.endsWith('.jpg')), 'TIFF scan kept as TIFF, with a viewing copy, in the order the scans were made: ' + l2files.join(', '));
+await page.waitForFunction(() => !document.querySelector('#inbox-chip button'), null, { timeout: 8000 }).catch(() => {});
+check(await page.locator('#inbox-chip button').count() === 0, 'the new-scans button goes once they are added');
+await page.click('.strip-item >> nth=2');
 await page.waitForFunction(() => document.querySelector('.stage img')?.naturalWidth === 600, null, { timeout: 10000 }).catch(() => {});
 check(await page.evaluate(() => document.querySelector('.stage img')?.naturalWidth) === 600, 'TIFF scan shows in the viewer');
 await page.click('a.btn.link[href="#/letters"]');
@@ -251,15 +280,23 @@ await page.keyboard.press('Escape');
 await go('#/letters');
 await page.click('.card >> nth=1');
 await page.click('[data-tab=details]');
-await page.fill('#d-from', 'Albert Hughes'); await page.press('#d-from', 'Tab');
-await page.locator('#d-to input').fill('Edna Hughes'); await page.locator('#d-to input').press('Enter');
+await page.locator('#d-from .pk-input').fill('Albert Hughes');
+await page.waitForSelector('#d-from .pk-item.hi');
+await page.locator('#d-from .pk-input').press('Enter');
+await page.locator('#d-to .pk-input').fill('Edna Hughes'); await page.locator('#d-to .pk-input').press('Enter');
+await page.waitForTimeout(300);
+check((await page.textContent('#d-from .chip')).includes('Albert Hughes') && (await page.textContent('#d-to')).includes('Edna Hughes'), 'writer and recipient chosen from the list as you type');
 await page.fill('#d-lnum', '26');
 await page.fill('#d-date', '20 June 1943');
 await page.waitForTimeout(300);
-const opts = await page.locator('#d-replies option').allTextContents();
-await page.selectOption('#d-replies', { index: 1 });
+await page.click('#d-replies');
+await page.waitForSelector('.modal #rp-all [data-id]');
+const opts = await page.locator('.modal #rp-all [data-id]').allTextContents();
+check(opts.some(o => o.includes('L001')), 'reply picker offers other letters');
+await page.fill('#rp-q', 'L001');
+await page.click('.modal #rp-all [data-id] >> nth=0');
 await page.waitForTimeout(700);
-check(opts.some(o => o.includes('L001')), 'reply-to list offers other letters');
+check((await page.textContent('#d-replies')).includes('L001'), 'the chosen reply shows on the button');
 
 // Person page: gaps, research links, addresses
 await go('#/people');
@@ -290,6 +327,110 @@ await page.click('#merge'); await page.click('.modal [data-yes]');
 await page.waitForSelector('#p-name');
 await page.waitForTimeout(400);
 check((await page.inputValue('#p-name')) === 'Albert Hughes' && await page.locator('.todo li').count() === 2 && await page.locator('.addr-row').count() === 1, 'merging people keeps the to-do list and addresses');
+const albertId = page.url().split('#/person/')[1];
+
+// ================= People: never the same person twice, never two people mixed up =================
+const peopleNow = async () => (await page.evaluate(() => window.desktop['db:getAll']('people'))).length;
+let nPeople = await peopleNow();
+await go('#/people');
+await page.click('#add-person');
+await page.fill('#pv', 'Albert Hughes'); await page.click('.modal .btn.primary');
+await page.waitForSelector('#p-name');
+check(page.url().endsWith(albertId) && await peopleNow() === nPeople, 'adding a name already listed opens that person instead of adding them twice');
+// "Did you mean": a nickname of someone listed
+await go('#/letters'); await page.click('.card >> nth=0'); await page.click('[data-tab=details]');
+await page.locator('#d-people .pk-input').fill('Bert Hughes');
+await page.waitForSelector('#d-people .pk-menu:not([hidden])');
+check((await page.textContent('#d-people .pk-menu')).includes('Did you mean') && (await page.textContent('#d-people .pk-menu')).includes('Albert Hughes') && await page.locator('#d-people .pk-item.hi').count() === 0, '“Bert Hughes” offers “Did you mean Albert Hughes?”, and Enter doesn’t guess');
+// A family word is never added as a person
+await page.locator('#d-people .pk-input').fill('Mother');
+await page.waitForTimeout(200);
+check((await page.textContent('#d-people .pk-menu')).includes('means different people') && await page.locator('#d-people .pk-add').count() === 0, '“Mother” asks who is meant and can’t be added as a person');
+// Someone else with the same name, added on purpose
+await page.locator('#d-people .pk-input').fill('Albert Hughes');
+await page.waitForSelector('#d-people .pk-add');
+check((await page.textContent('#d-people .pk-add')).includes('someone else with this name'), 'a second person with the same name can be added, on purpose');
+await page.locator('#d-people .pk-add').dispatchEvent('mousedown');
+await page.waitForTimeout(500);
+check(await peopleNow() === nPeople + 1, 'the namesake is a separate person');
+await page.locator('#d-to .pk-input').fill('Albert Hughes');
+await page.waitForTimeout(200);
+check((await page.textContent('#d-to .pk-menu')).includes('2 people are called') && await page.locator('#d-to .pk-item.hi').count() === 0, 'with two people of that name, the list asks which, showing their details');
+await page.locator('#d-to .pk-input').fill('');
+await page.click('[data-tab=details]'); // closes the menu
+await go('#/people');
+await page.waitForSelector('.dups');
+check((await page.textContent('.dups')).includes('same name'), 'People lists the possible duplicate pair');
+await page.click('[data-diff="0"]');
+await page.waitForTimeout(400);
+check(await page.locator('.dups').count() === 0, '“Different people” stops the pair being shown again');
+// The info buttons
+await page.click('.page-head + p .info-btn');
+await page.waitForSelector('.info-pop');
+check((await page.textContent('.info-pop')).includes('listed once'), 'the little i explains what a section is for');
+await page.click('.info-pop button');
+// People in no letters can be tidied away
+await page.click('#add-person');
+await page.fill('#pv', 'Zebedee Typo'); await page.click('.modal .btn.primary');
+await page.waitForSelector('#p-name');
+await go('#/people');
+check((await page.textContent('.unused')).includes('Zebedee Typo'), 'someone in no letters is listed under “In no letters”');
+await page.click('#tidy-people'); await page.click('.modal [data-yes]');
+await page.waitForTimeout(500);
+check(!(await page.evaluate(() => window.desktop['db:getAll']('people'))).some(p => p.name === 'Zebedee Typo'), 'the tidy-up removes people with nothing but a name');
+// A living person's own details stay out of exports
+await page.click('#ptable a:text-is("Edna Hughes")');
+await page.waitForSelector('#p-living');
+await page.fill('#p-lifeDates', '1919–'); await page.check('#p-living');
+await page.click('#addr-add');
+await page.locator('.addr-row input[data-f=address]').fill('LIVING-ADDRESS 3 Hollin Lane');
+await page.waitForTimeout(700);
+
+// Previous / next follow the filtered list; AI drafts for many letters show the cost first
+await go('#/letters');
+await page.selectOption('#f-status', 'none');
+await page.waitForTimeout(300);
+const shown = await page.locator('.card').count();
+await page.click('.card >> nth=0');
+await page.waitForSelector('.letter-head');
+check(shown < 2 || (await page.textContent('.head-actions')).includes(`1 of ${shown} in your list`), 'previous/next follow the filtered Letters list');
+await go('#/letters');
+await page.selectOption('#f-status', '');
+await page.click('#batch-ai');
+await page.waitForSelector('.modal h2');
+const batchText = await page.textContent('.modal');
+check(/AI drafts for \d+ scan/.test(batchText) && /Cost: roughly \d+p to \d+p/.test(batchText), 'AI drafts for many letters shows how many scans and the rough cost before starting');
+await page.click('#ba-go');
+await page.waitForSelector('#ba-stop');
+await page.click('.modal [data-close]'); // Hide
+const chipSeen = await page.waitForSelector('#ai-chip button', { timeout: 3000 }).then(() => true).catch(() => false);
+if (chipSeen) await page.evaluate(() => { document.querySelector('#ai-chip button')?.click(); document.querySelector('#ba-stop')?.click(); });
+await page.waitForFunction(() => !document.querySelector('#ai-chip button'), null, { timeout: 120000 });
+check(chipSeen, 'hidden AI drafting shows a chip at the top that brings back the Stop button');
+check((await page.textContent('#toasts')).includes('AI draft'), 'AI drafting reports how many drafts are ready when it finishes or is stopped');
+await page.locator('.modal-backdrop').evaluateAll(els => els.forEach(e => e.remove()));
+const toastBox = await page.locator('#toasts').boundingBox();
+check(toastBox && toastBox.x > 600, 'messages appear at the bottom right, away from the scan');
+
+// A scan added to the wrong letter: move it to a new letter, then back; the emptied letter is offered for deletion
+{
+  const before = (await page.evaluate(() => window.desktop['db:getAll']('letters'))).length;
+  const src = (await page.evaluate(() => window.desktop['db:getAll']('letters'))).find(l => l.pageIds.length >= 2);
+  await go('#/letter/' + src.id);
+  await page.click('[data-tab=transcribe]');
+  await page.click('.strip-item >> nth=-1'); await page.waitForTimeout(300);
+  await page.click('.pg-more summary'); await page.click('#pg-moveto'); await page.click('.modal [data-new]');
+  await page.waitForFunction(n => window.desktop['db:getAll']('letters').then(ls => ls.length === n), before + 1);
+  const made = (await page.evaluate(() => window.desktop['db:getAll']('letters'))).find(l => l.pageIds.length === 1 && l.id !== src.id && !l.fromId);
+  check(!!made, 'Move to another letter › Make it a new letter takes the scan into a new letter');
+  await go('#/letter/' + made.id); await page.click('[data-tab=transcribe]');
+  await page.click('.pg-more summary'); await page.click('#pg-moveto'); await page.fill('#mv-q', src.ref); await page.click(`.modal [data-to="${src.id}"]`);
+  await page.waitForSelector('.confirm-msg');
+  check((await page.textContent('.confirm-msg')).includes('has no scans left'), 'moving the last scan out of a letter asks whether to delete the empty letter');
+  await page.click('[data-yes]'); await page.waitForTimeout(800);
+  const after = await page.evaluate(() => window.desktop['db:getAll']('letters'));
+  check(after.length === before && after.find(l => l.id === src.id).pageIds.length === src.pageIds.length, 'the scan is back in its letter and the empty letter is gone');
+}
 
 // ================= Places and map =================
 await go('#/places');
@@ -343,6 +484,11 @@ const exp = readdirSync(join(ARCH, 'exports'));
 check(exp.some(f => f.endsWith('.csv')) && exp.some(f => f.endsWith('.docx')), 'CSV and Word exports saved: ' + exp.join(', '));
 const csv = readFileSync(join(ARCH, 'exports', exp.find(f => f.endsWith('.csv'))), 'utf8');
 check(csv.includes('Gran’s tin of letters') && !csv.includes('NOTE-ASK-AUNT-MAY') && !csv.includes('SECRET-FAMILY-ROW'), 'spreadsheet has “where it came from”, but no notes or private passages');
+await page.click('#csv-people');
+await page.waitForTimeout(800);
+const pcsvName = readdirSync(join(ARCH, 'exports')).find(f => f.startsWith('people-'));
+const pcsv = pcsvName ? readFileSync(join(ARCH, 'exports', pcsvName), 'utf8') : '';
+check(pcsv.includes('Edna Hughes') && pcsv.includes('living') && !pcsv.includes('LIVING-ADDRESS') && !pcsv.includes('1919'), 'a living person’s dates and addresses are left out of the people spreadsheet');
 await page.click('#booklet');
 await page.waitForSelector('#do-pdf:not([disabled])', { timeout: 30000 });
 check((await page.textContent('main')).includes('left out') && await page.locator('.b-letter >> nth=0').locator('.b-page.noscan').count() >= 1, 'booklet leaves out the scan of a page with a private passage');

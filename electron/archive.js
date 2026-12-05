@@ -117,6 +117,7 @@ class Archive {
       getHist: db.prepare('SELECT store, id, data FROM history WHERE hid = ?'),
       count: db.prepare('SELECT store, COUNT(*) AS n FROM records GROUP BY store'),
       info: db.prepare('SELECT value FROM info WHERE key = ?'),
+      pageBySha: db.prepare("SELECT data FROM records WHERE store = 'pages' AND json_extract(data,'$.sha256') = ? LIMIT 1"),
       setInfo: db.prepare('INSERT INTO info (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
     };
     return this;
@@ -214,12 +215,18 @@ class Archive {
     await writeAtomic(this.abs(this.thumbRel(pageId)), Buffer.from(bytes));
   }
 
+  // The page whose original scan is exactly this file (by its fingerprint), if any.
+  pageWithSha(sha) {
+    const row = sha && this.q.pageBySha.get(sha);
+    return row ? JSON.parse(row.data) : null;
+  }
+
   // Give every scan of a letter its proper name: <REF>/<REF>-p01.jpg, -env-front, -env-back, -enc01.
   // Returns the pages whose file changed (already saved in the catalogue).
   async tidyLetter(letter) {
     const ref = safeName(letter.ref);
     const pages = (letter.pageIds || []).map(id => this.q.get.get('pages', id)).filter(Boolean).map(r => JSON.parse(r.data));
-    const counters = { page: 0, envelope: 0, enclosure: 0 };
+    const counters = { page: 0, envelope: 0, enclosure: 0, picture: 0 };
     const envTotal = pages.filter(p => p.side === 'env-front' || p.side === 'env-back').length;
     const plan = [];
     for (const p of pages) {
@@ -231,6 +238,7 @@ class Archive {
         suffix = envTotal > 2 ? `${p.side}${String(Math.ceil(counters.envelope / 2)).padStart(2, '0')}` : p.side;
         if (plan.some(x => x.suffix === suffix)) suffix += '-' + counters.envelope;
       } else if (p.side === 'enclosure') suffix = 'enc' + String(++counters.enclosure).padStart(2, '0');
+      else if (p.side === 'picture') suffix = 'pic' + String(++counters.picture).padStart(2, '0');
       else suffix = 'p' + String(++counters.page).padStart(2, '0');
       const want = `originals/${ref}/${ref}-${suffix}.${ext}`;
       if (want !== p.file) plan.push({ p, from: p.file, to: want, suffix });

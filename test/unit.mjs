@@ -56,6 +56,21 @@ try { await a.tidyLetter({ id: 'lb', ref: 'L-12', pageIds: ['pg2'] }); } catch {
 check(refused && readFileSync(join(T, 'names', 'originals', 'L-12', 'L-12-p01.jpg'), 'utf8') === 'first letter scan', 'renaming refuses to overwrite another letter\'s scan');
 a.close();
 
+// Matching people's names (src/names.mjs)
+const nm = await import('../src/names.mjs');
+check(nm.compareNames('Mrs. Pickles', 'Mrs Pickles') === 'same', 'names differing only by dots or titles are the same');
+check(nm.compareNames('Tom Hughes', 'Thomas Hughes') === 'near' && nm.compareNames('Bert Hughes', 'Albert Hughes') === 'near', 'nicknames are a near match');
+check(nm.compareNames('T. Hughes', 'Thomas Hughes') === 'near' && nm.compareNames('Spr. A. Hughes', 'Albert Hughes') === 'near', 'initials and ranks are a near match');
+check(nm.compareNames('Ada Hugehs', 'Ada Hughes') === 'near' && nm.compareNames('Albret Hughes', 'Albert Hughes') === 'near', 'small spelling slips are a near match');
+check(nm.compareNames('Ada Hughes', 'Edna Hughes') === null && nm.compareNames('Edna Hughes', 'Edna Walker') === null, 'different first names, or different surnames, are not matched');
+const fam = [{ id: 'a', name: 'Ada Hughes', aka: 'née Pickles' }, { id: 'e', name: 'Edna Hughes', aka: 'née Walker' }, { id: 'm', name: 'Mrs Pickles' }, { id: 't', name: 'Thomas Hughes', aka: 'Tom' }, { id: 'j', name: 'Thomas Hughes', aka: 'Tommy' }];
+check(nm.matchPeople(fam, 'Thomas Hughes').exact.length === 2, 'two people with the same name are both found, not merged');
+check(nm.matchPeople(fam, 'Edna Walker').exact[0]?.id === 'e', 'a maiden name (née Walker) finds the person');
+const dd = nm.possibleDuplicates(fam);
+check(dd.length === 1 && dd[0].kind === 'same', 'only the true namesakes are flagged as possible duplicates');
+check(nm.possibleDuplicates(fam, new Set([nm.pairKey('t', 'j')])).length === 0, 'a pair marked as different people is not flagged again');
+check(['Mother', 'my dear Mother', 'the nipper', 'Dad', 'Mother (the writer’s mother?)'].every(nm.isFamilyWord) && !nm.isFamilyWord('Mrs Pickles') && !nm.isFamilyWord('Bert'), 'family words like “Mother” are recognised');
+
 rmSync(T, { recursive: true, force: true });
 console.log(failures ? `\n${failures} UNIT CHECK(S) FAILED` : '\nUNIT CHECKS PASSED');
 process.exit(failures ? 1 : 0);

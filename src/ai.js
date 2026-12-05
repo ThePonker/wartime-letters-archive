@@ -111,10 +111,13 @@ const DETAILS_SCHEMA = {
 };
 DETAILS_SCHEMA.required = Object.keys(DETAILS_SCHEMA.properties);
 
-export async function suggestDetails(settings, transcription, { knownPeople = [], knownPlaces = [] } = {}) {
+export async function suggestDetails(settings, transcription, { knownPeople = [], knownPlaces = [], writer = '', recipients = [] } = {}) {
   if (!transcription.trim()) throw new Error('There is no transcription to read yet. Type or AI-read the pages first.');
   const hints = [];
-  if (knownPeople.length) hints.push(`People already in the archive (reuse these exact names when they match): ${knownPeople.slice(0, 150).join('; ')}`);
+  if (knownPeople.length) hints.push(`People already in the archive, with what is known about them. When a name in the letter is one of these people, give their name exactly as listed here (before the first comma):\n${knownPeople.slice(0, 200).map(p => '- ' + p).join('\n')}`);
+  if (writer) hints.push(`The writer is already recorded as: ${writer}.`);
+  if (recipients.length) hints.push(`The recipient is already recorded as: ${recipients.join(', ')}.`);
+  hints.push('Letters often name family members by relationship ("Mother", "Dad", "your sister", "the nipper"). Work out who is meant from the writer, the recipient and the relationships listed above, and give that person\'s listed name. If you cannot be sure who it is, give the word itself followed by your best guess in brackets, e.g. "Mother (the writer\'s mother?)", so the archive owner can decide. Never treat two different people with the same name as one person.');
   if (knownPlaces.length) hints.push(`Places already in the archive (reuse these exact names when they match): ${knownPlaces.slice(0, 150).join('; ')}`);
   if (settings.extraInstructions) hints.push(`Notes from the archive owner: ${settings.extraInstructions}`);
   const { text } = await call(settings, {
