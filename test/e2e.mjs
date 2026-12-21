@@ -44,6 +44,13 @@ writeFileSync(GEO, JSON.stringify({
   // A British street named after a WW1 battle must not be taken as the town of Arras
   arras: [{ ...res('Arras Road, Cardiff, Wales, United Kingdom', 51.5, -3.2, 'Cardiff'), accuracy: 'street' }],
   etaples: [res('Etaples, Pas-de-Calais, France', 50.51, 1.64, 'Etaples', 'France')],
+  // Two towns of the same name: never guessed between
+  fulham: [res('Fulham, London, England, United Kingdom', 51.473, -0.2, 'Fulham'), res('Fulham, Adelaide, South Australia, Australia', -34.93, 138.52, 'Fulham', 'Australia')],
+  // British places with "France" in the name, which used to push the country out of the list
+  france: [{ ...res('France Lane, Ashford, Kent, United Kingdom', 51.1, 0.9, 'Ashford'), accuracy: 'street' }],
+  okehampton: [res('Okehampton, Devon, England, United Kingdom', 50.738, -4.003, 'Okehampton')],
+  '12 high street, okehampton, devon': [{ ...res('12 High Street, Okehampton, Devon, United Kingdom', 50.739, -4.004, 'Okehampton'), accuracy: 'exact' }],
+  'b coy, 2nd bn royal norfolk regt': [res('Norfolk, England, United Kingdom', 52.6, 1.0, 'Norfolk')],
 }));
 const aiBodies = [];
 const TEST_TRASH = () => { const d = join(INBOX, 'Removed after adding'); return existsSync(d) ? readdirSync(d).length : 0; };
@@ -252,6 +259,47 @@ await page.waitForSelector('#d-toplace [data-geo="0"]');
 await page.locator('#d-toplace [data-geo="0"]').dispatchEvent('mousedown');
 await page.waitForSelector('#d-toplace .ok');
 check(true, 'sent-to place mapped too');
+// Typing a place and moving on, as people do
+const placesNow = () => page.evaluate(() => window.desktop['db:getAll']('places'));
+const toAddrBefore = await page.inputValue('#d-toaddr');
+await toBox.fill('Fulhan'); await toBox.press('Tab');
+await page.waitForSelector('#d-toplace .pf-choose');
+check(true, 'a place typed with no map match says “Not on the map: choose where”');
+await toBox.fill('Fulham'); await toBox.press('Tab');
+await page.waitForSelector('#d-toplace .pf-choose');
+await page.waitForTimeout(1200);
+let pls = await placesNow();
+check(!pls.some(p => p.name === 'Fulhan'), 'a misspelt place, once corrected, is removed from the list (Fulhan)');
+check(pls.find(p => p.name === 'Fulham')?.lat == null, 'with two towns of that name (London and Adelaide) it asks, rather than guessing');
+await page.locator('#d-toplace').scrollIntoViewIfNeeded(); await page.screenshot({ path: SHOTS + '/04b-choose-where.png' });
+await page.click('#d-toplace .pf-choose');
+await page.waitForSelector('#d-toplace [data-geo="0"]');
+await page.locator('#d-toplace [data-geo="0"]').dispatchEvent('mousedown');
+await page.waitForSelector('#d-toplace .ok');
+check((await placesNow()).find(p => p.name === 'Fulham')?.lat > 51, '“choose where” lets her pick Fulham, London');
+await toBox.fill('France'); await toBox.press('Tab');
+for (let i = 0; i < 40 && !(await placesNow()).some(p => p.name === 'France' && p.lat != null); i++) await page.waitForTimeout(250);
+pls = await placesNow();
+check(pls.find(p => p.name === 'France')?.accuracy === 'country' && Math.abs(pls.find(p => p.name === 'France').lat - 46.6) < 1, '“France” goes on the map as the country, not a British lane');
+check(pls.some(p => p.name === 'Fulham'), 'a place with a map position chosen by hand is kept when swapped out');
+// The town offered from an ordinary address
+await toBox.fill(''); await toBox.press('Tab');
+await page.waitForFunction(() => !document.querySelector('#d-toplace .ok'), null, { timeout: 10000 }).catch(() => {});
+await page.waitForTimeout(800);
+await page.fill('#d-toaddr', '12 High Street\nOkehampton, Devon');
+await page.locator('#d-toaddr').dispatchEvent('change');
+await page.waitForSelector('#d-town-to .town-offer', { timeout: 8000 });
+check((await page.textContent('#d-town-to')).includes('Okehampton'), 'an ordinary address offers its town for “Sent to”');
+await page.screenshot({ path: SHOTS + '/04c-town-offer.png' });
+await page.click('#d-town-to [data-use]');
+await page.waitForFunction(() => document.querySelector('#d-toplace input')?.value === 'Okehampton' && document.querySelector('#d-toplace .ok'), null, { timeout: 10000 }).catch(() => {});
+check((await page.inputValue('#d-toplace input')) === 'Okehampton', 'one click fills “Sent to” with the town, on the map');
+pls = await placesNow();
+check(!pls.some(p => p.name === 'France'), 'a country placed only from the built-in list is removed once no letter uses it');
+await page.fill('#d-toaddr', toAddrBefore); await page.locator('#d-toaddr').dispatchEvent('change');
+await page.locator('#d-toplace input').fill('Bolton'); await page.locator('#d-toplace input').press('Tab');
+await page.waitForFunction(() => document.querySelector('#d-toplace input')?.value === 'Bolton' && document.querySelector('#d-toplace .ok'), null, { timeout: 10000 }).catch(() => {});
+await page.waitForTimeout(800);
 // Type-specific fields
 await page.selectOption('#d-type', 'Field Service Post Card (WW1)');
 await page.waitForSelector('[data-fspc="0"]');
@@ -353,6 +401,16 @@ check((await page.textContent('#d-people .pk-add')).includes('someone else with 
 await page.locator('#d-people .pk-add').dispatchEvent('mousedown');
 await page.waitForTimeout(500);
 check(await peopleNow() === nPeople + 1, 'the namesake is a separate person');
+// A misspelt person added and then taken out again is removed from the list
+await page.locator('#d-people .pk-input').fill('Wilfrd Smyth');
+await page.waitForSelector('#d-people .pk-add');
+await page.locator('#d-people .pk-add').dispatchEvent('mousedown');
+await page.waitForTimeout(800);
+const hasWilfrd = async () => (await page.evaluate(() => window.desktop['db:getAll']('people'))).some(p => p.name === 'Wilfrd Smyth');
+const wasAdded = await hasWilfrd();
+await page.locator('#d-people .chip:has-text("Wilfrd Smyth") button').click();
+for (let i = 0; i < 20 && await hasWilfrd(); i++) await page.waitForTimeout(250);
+check(wasAdded && !(await hasWilfrd()) && await peopleNow() === nPeople + 1, 'a mistyped person, once taken out of the letter, is removed from the list');
 await page.locator('#d-to .pk-input').fill('Albert Hughes');
 await page.waitForTimeout(200);
 check((await page.textContent('#d-to .pk-menu')).includes('2 people are called') && await page.locator('#d-to .pk-item.hi').count() === 0, 'with two people of that name, the list asks which, showing their details');

@@ -431,3 +431,9 @@ p.warn { color: var(--warn); }
 .pg-menu .btn { text-align: left; }
 #pg-side { max-width: 13rem; }
 .warn-text { color: #8a5a00; }
+/* A place box whose place isn't on the map yet: a clear button rather than small grey text */
+.pf-state .warn-btn { background: #fff4e0; border-color: #d9a441; color: #7a4b00; font-weight: 600; }
+.pf-state .warn-btn:hover { background: #ffe9c2; }
+.town-offer strong { color: var(--ink, #222); }
+/* The "choose where" button sits under the box, where it can be clicked, rather than over the text */
+.pf-state:has(.warn-btn) { position: static; display: block; margin-top: .3rem; pointer-events: auto; }

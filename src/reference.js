@@ -158,7 +158,7 @@ export const PLACE_KINDS = [
 ];
 
 export const ACCURACY = [
-  ['exact', 'Exact address'], ['street', 'Street'], ['town', 'Town or village'], ['approximate', 'Approximate'], ['unmappable', "Can't be mapped"],
+  ['exact', 'Exact address'], ['street', 'Street'], ['town', 'Town or village'], ['country', 'Country or region'], ['approximate', 'Approximate'], ['unmappable', "Can't be mapped"],
 ];
 
 // One-click searches for a person. Each takes a person record and returns a URL, or null if there's not enough to search on.

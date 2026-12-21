@@ -10,7 +10,7 @@ import UTIF from 'utif';
 import { feature as topoFeature } from 'topojson-client';
 import worldTopo from 'world-atlas/countries-50m.json';
 
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.3.1';
 const D = window.desktop;
 
 // ---------------------------------------------------------------------------
@@ -46,6 +46,7 @@ async function loadAll() {
   const settings = meta.find(m => m.id === 'settings');
   S.settings = { id: 'settings', apiKey: '', model: DEFAULT_MODEL, extraInstructions: '', glossary: [], showHistory: true, ...(settings || {}) };
   S.settings.apiKey = await D['app:getApiKey']();
+  snapLinks();
 }
 
 const MAPS = { letters: S.letters, pages: S.pages, people: S.people, places: S.places, events: S.events };
@@ -75,6 +76,7 @@ async function save(store, obj) {
     toast('Could not save: ' + e.message, 'error');
     throw e;
   }
+  if (store === 'letters') await dropLeftovers([obj]);
 }
 
 async function saveMany(ops) {
@@ -84,6 +86,53 @@ async function saveMany(ops) {
   }
   setSaving('saving');
   try { await track(db.batch(ops)); setSaving('saved'); } catch (e) { setSaving('error'); toast('Could not save: ' + e.message, 'error'); throw e; }
+  for (const op of ops) if (op.store === 'letters' && op.deleteId) LINKS.delete(op.deleteId);
+  const letters = ops.filter(op => op.store === 'letters' && op.value).map(op => op.value);
+  if (letters.length) await dropLeftovers(letters);
+}
+
+// ---------- Leftovers: a mistyped name that was then corrected ----------
+// Each letter's people and places as they were last saved. When a person or place is swapped out
+// of a letter and is now in no letter at all, and nothing but its name was ever recorded for it
+// (a typo such as "Fulhan" corrected to "Fulham"), it is removed, so it isn't offered again.
+// Anything with details of its own is kept, and listed under "In no letters" instead.
+// Deleting a whole letter never removes anything.
+const LINKS = new Map();
+const linksOf = l => ({
+  people: new Set([l.fromId, ...(l.toIds || []), ...(l.peopleIds || [])].filter(Boolean)),
+  places: new Set([l.placeId, l.toPlaceId, ...(l.placeIds || [])].filter(Boolean)),
+});
+function snapLinks() { LINKS.clear(); for (const l of S.letters.values()) LINKS.set(l.id, linksOf(l)); }
+const personInUse = id => [...S.letters.values()].some(l => linksOf(l).people.has(id)) || [...S.people.values()].some(p => (p.addresses || []).some(a => a.personId === id));
+const placeInUse = id => [...S.letters.values()].some(l => linksOf(l).places.has(id)) || [...S.people.values()].some(p => (p.addresses || []).some(a => a.placeId === id));
+// A place with nothing of its own: no notes or other names, not marked by hand, and either not on
+// the map or put there only by a map search (which can be done again in a moment).
+const onlyAPlaceName = pl => !pl.byHand && !String(pl.notes || '').trim() && !String(pl.aka || '').trim() && !pl.kind && pl.accuracy !== 'unmappable'
+  && (pl.lat == null || /OpenStreetMap|Built-in list/.test(pl.geoSource || ''));
+// People and places made since the program opened: a typo corrected straight away may never have
+// been saved in a letter, so these are checked on every letter save too.
+const FRESH = { people: new Set(), places: new Set() };
+async function dropLeftovers(letters) {
+  const gone = { people: new Set(FRESH.people), places: new Set(FRESH.places) };
+  for (const l of letters) {
+    const before = LINKS.get(l.id), now = linksOf(l);
+    LINKS.set(l.id, now);
+    if (!before) continue;
+    for (const k of ['people', 'places']) for (const id of before[k]) if (!now[k].has(id)) gone[k].add(id);
+  }
+  const ops = [], names = [];
+  for (const id of gone.people) {
+    const p = S.people.get(id);
+    if (p && onlyAName(p) && !p.living && !personInUse(id)) { ops.push({ store: 'people', deleteId: id }); names.push(p.name); }
+  }
+  for (const id of gone.places) {
+    const pl = S.places.get(id);
+    if (pl && onlyAPlaceName(pl) && !placeInUse(id)) { ops.push({ store: 'places', deleteId: id }); names.push(pl.name); }
+  }
+  if (!ops.length) return;
+  for (const op of ops) FRESH[op.store].delete(op.deleteId);
+  await saveMany(ops);
+  toast(`No longer in any letter, so removed from the list: ${names.map(n => `“${n}”`).join(', ')}.`, 'info', 5000);
 }
 
 // The API key is kept by Windows, encrypted, outside the archive; everything else is in the catalogue.
@@ -155,11 +204,13 @@ async function resolveName(kind, name) {
     ? { id: uid('p_'), name, aka: '', relationship: '', rank: '', serviceNumber: '', unit: '', lifeDates: '', notes: '', created: Date.now() }
     : { id: uid('pl_'), name, lat: null, lng: null, notes: '', created: Date.now(), ...(POSTAL_RE.test(name) ? { kind: 'postal' } : {}) };
   await save(kind === 'person' ? 'people' : 'places', rec);
+  FRESH[kind === 'person' ? 'people' : 'places'].add(rec.id);
   return rec.id;
 }
 
+const freshPerson = p => { FRESH.people.add(p.id); return p; };
 // ---------- People: telling them apart, and never adding the same person twice ----------
-const newPerson = name => ({ id: uid('p_'), name, aka: '', relationship: '', rank: '', serviceNumber: '', unit: '', lifeDates: '', notes: '', created: Date.now() });
+const newPerson = name => freshPerson({ id: uid('p_'), name, aka: '', relationship: '', rank: '', serviceNumber: '', unit: '', lifeDates: '', notes: '', created: Date.now() });
 const personDetails = p => [p.relationship, p.lifeDates, [p.rank, p.unit].filter(Boolean).join(', ')].filter(Boolean).join(' · ');
 const hasNamesake = p => [...S.people.values()].some(q => q.id !== p.id && normName(q.name) === normName(p.name));
 // The name to show, with something to tell namesakes apart ("Thomas Hughes (1888–1961)").
@@ -1619,7 +1670,7 @@ function drawDetails(body, l, onTitle) {
         <div class="field"><span class="label">Written from (place) ${infoBtn('placeFrom')}</span><div id="d-place"></div></div>
       </div>
       <label>Sender's address as written <span class="muted">(copy it exactly: service number, rank, unit, FPO, ship or camp)</span> ${infoBtn('fromAddress')}<textarea id="d-fromaddr" data-k="fromAddress" rows="2" placeholder="e.g. 14472331 Pte J. Smith, B Coy, 2nd Bn Royal Norfolk Regt, c/o APO">${v('fromAddress')}</textarea></label>
-      <div id="d-addr-hint-from"></div>
+      <div id="d-addr-hint-from"></div><div id="d-town-from"></div>
       <div class="grid2">
         ${txt('d-lnum', `Writer's own letter number ${infoBtn('letterNumber')}`, 'letterNumber', 'e.g. 23, if the writer numbered their letters')}
         ${txt('d-fpo', `Field Post Office or APO number ${infoBtn('fpo')}`, 'fpo', 'e.g. FPO 302')}
@@ -1631,7 +1682,7 @@ function drawDetails(body, l, onTitle) {
         <div class="field"><span class="label">Sent to (place) ${infoBtn('placeTo')}</span><div id="d-toplace"></div></div>
       </div>
       <label>Recipient's address as written ${infoBtn('toAddress')}<textarea id="d-toaddr" data-k="toAddress" rows="2" placeholder="e.g. Mrs E. Hughes, 14 Mill Lane, Bolton, Lancs">${v('toAddress')}</textarea></label>
-      <div id="d-addr-hint-to"></div>
+      <div id="d-addr-hint-to"></div><div id="d-town-to"></div>
       <div class="field"><span class="label">This replies to ${infoBtn('repliesTo')}</span><div class="row"><button type="button" class="btn" id="d-replies">${l.repliesTo && S.letters.get(l.repliesTo) ? `↩ ${esc(S.letters.get(l.repliesTo).ref)} · ${esc(letterTitle(S.letters.get(l.repliesTo)))}` : 'Not a reply, or not known · Choose…'}</button>${l.repliesTo ? '<button type="button" class="btn small" id="d-replies-clear">Clear</button>' : ''}</div></div>
       ${txt('d-repliesnote', `Reply clue <span class="muted">(what the letter says, e.g. “thanks for yours of the 5th”)</span> ${infoBtn('replyClue')}`, 'repliesToNote')}
       ${repliesHere.length ? `<p class="small">Answered by: ${repliesHere.map(x => `<a href="#/letter/${x.id}">${esc(x.ref)}</a>`).join(', ')}</p>` : ''}
@@ -1754,6 +1805,53 @@ function drawDetails(body, l, onTitle) {
     hint((l.toIds || [])[0], '#d-addr-hint-to', 'toAddress');
   };
   addressHints();
+
+  // An ordinary address with a street ("12 High Street, Okehampton, Devon") names its town: offer it
+  // for the place box when that is empty. Forces addresses (APO, c/o, regiments) have no street the
+  // map can find, so nothing is offered for them, and the town must be written in the address itself.
+  const townOffer = async (key, placeKey, sel, label) => {
+    const target = body.querySelector(sel);
+    if (!target) return;
+    const addr = String(l[key] || '').trim();
+    if (target.dataset.addr === addr && target.firstChild && !l[placeKey]) return; // already offered: leave the buttons be
+    target.innerHTML = ''; target.dataset.addr = '';
+    if (!addr || l[placeKey] || POSTAL_RE.test(addr) || townsDeclined.has(l.id + key + addr)) return;
+    let res;
+    try { res = await geocode(addr.replace(/\s*\n\s*/g, ', '), { ukFirst: true, limit: 3 }); } catch { return; }
+    if (String(l[key] || '').trim() !== addr || l[placeKey] || !document.body.contains(target)) return;
+    const named = t => new RegExp(`(^|[^a-z])${t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^a-z]|$)`, 'i').test(addr);
+    const r = (res || []).find(x => ['exact', 'street'].includes(x.accuracy) && x.address.town && named(x.address.town));
+    if (!r) return;
+    const town = r.address.town;
+    target.dataset.addr = addr;
+    target.innerHTML = `<p class="small addr-hint town-offer">${label}: <strong>${esc(town)}</strong>, from the address? <button class="btn small" type="button" data-use>Use it</button> <button class="btn link small" type="button" data-no>No</button></p>`;
+    target.querySelector('[data-no]').onclick = () => { townsDeclined.add(l.id + key + addr); target.innerHTML = ''; };
+    target.querySelector('[data-use]').onclick = async () => {
+      const pl = findByName(S.places, town) || { id: uid('pl_'), name: town, lat: null, lng: null, notes: '', created: Date.now() };
+      if (!located(pl) && !isPostal(pl) && pl.accuracy !== 'unmappable') {
+        let placed = false;
+        try { placed = await placeIfClear(pl, await geocode(town, { ukFirst: true, limit: 5 })); } catch { /* use the address's position */ }
+        if (!placed) {
+          pl.lat = r.lat; pl.lng = r.lng; pl.accuracy = 'town';
+          pl.geoLabel = [town, r.address.county, r.address.country].filter(Boolean).join(', ');
+          pl.geoSource = r.source;
+          await save('places', pl);
+        }
+      } else if (!S.places.has(pl.id)) await save('places', pl);
+      l[placeKey] = pl.id;
+      persist.flush();
+      await save('letters', l);
+      toast(`${label}: ${town}${located(pl) ? ', on the map' : ''}.`, 'success', 3000);
+      drawDetails(body, l, onTitle);
+    };
+  };
+  const townOffers = () => {
+    townOffer('fromAddress', 'placeId', '#d-town-from', 'Written from');
+    townOffer('toAddress', 'toPlaceId', '#d-town-to', 'Sent to');
+  };
+  body.querySelector('#d-fromaddr').addEventListener('change', townOffers);
+  body.querySelector('#d-toaddr').addEventListener('change', townOffers);
+  townOffers();
 
   body.querySelector('#ai-suggest').onclick = async () => {
     if (!S.settings.apiKey) { needKey(); return; }
@@ -2259,16 +2357,49 @@ function applyGeo(place, r) {
   place.geoSource = r.source;
 }
 
+// The one map result that clearly is the place typed: a country or region named exactly, or the
+// only town or village of that name. Several towns of the same name (Fulham in London and in
+// Australia, Alexandria in Scotland and in Egypt) are never guessed between: that is asked.
+function clearMatch(name, res) {
+  if (!res || !res.length) return null;
+  if (res[0].exact) return res[0];
+  const n = String(name || '').trim().toLowerCase();
+  const named = res.filter(r => r.label.toLowerCase().startsWith(n + ',') || r.label.toLowerCase() === n);
+  return named.length === 1 && ['town', 'country'].includes(named[0].accuracy) ? named[0] : null;
+}
+
+// Put a place on the map if the search gives one clear answer. Returns true if it was placed.
+async function placeIfClear(pl, res) {
+  if (!pl || located(pl) || isPostal(pl) || pl.accuracy === 'unmappable') return false;
+  if (!res) { try { res = await geocode(pl.name, { ukFirst: true, limit: 5 }); } catch { return false; } }
+  const clear = clearMatch(pl.name, res);
+  if (!clear) return false;
+  applyGeo(pl, clear);
+  await save('places', pl);
+  return true;
+}
+
+const placeState = cur => !cur ? ''
+  : located(cur) ? `<span class="ok small" title="${esc(cur.geoLabel || 'On the map')}">● on map</span>`
+  : isPostal(cur) ? '<span class="muted small" title="Postal addresses are kept off the map">postal address</span>'
+  : cur.accuracy === 'unmappable' ? '<span class="muted small">can’t be mapped</span>'
+  : '<button type="button" class="btn small warn-btn pf-choose" title="This place isn’t on the map yet">⚠ Not on the map: choose where</button>';
+
+// Town offers from an address that were turned down ("No"), for this session.
+const townsDeclined = new Set();
+
 // A place box for a letter: type a name, pick an existing place or a map match.
-// One click and the place is created (or updated) with its map position.
+// One click and the place is created (or updated) with its map position. Typing a name and moving
+// on also works: a clear match is placed by itself, otherwise the box asks where it is.
 function placeField(el, { placeId, placeholder, onPick }) {
   const cur = S.places.get(placeId);
   el.innerHTML = `<div class="placefield"><input type="text" value="${esc(cur?.name || '')}" placeholder="${esc(placeholder)}" autocomplete="off">
-    <span class="pf-state">${cur ? located(cur) ? '<span class="ok small" title="On the map">● on map</span>' : isPostal(cur) ? '<span class="muted small" title="Postal addresses are kept off the map">postal address</span>' : cur.accuracy === 'unmappable' ? '<span class="muted small">can’t be mapped</span>' : '<span class="warn small">not on map</span>' : ''}</span>
+    <span class="pf-state">${placeState(cur)}</span>
     <div class="pf-list" hidden></div></div>`;
   const input = el.querySelector('input'), list = el.querySelector('.pf-list');
-  let token = 0, picked = false;
-  const pick = async (id) => { picked = true; list.hidden = true; await onPick(id); placeField(el, { placeId: id, placeholder, onPick }); };
+  let token = 0, picked = false, last = { q: '', res: null };
+  const redraw = id => placeField(el, { placeId: id, placeholder, onPick });
+  const pick = async (id) => { picked = true; list.hidden = true; await onPick(id); redraw(id); };
   const lookup = debounce(async () => {
     const q = input.value.trim();
     const my = ++token;
@@ -2302,19 +2433,28 @@ function placeField(el, { placeId, placeholder, onPick }) {
       };
     };
     draw([], '<span class="muted small">Searching the map…</span> ');
-    try { draw(await geocode(q, { ukFirst: true, limit: 5 })); } catch (err) { draw([], `<span class="muted small">Map search unavailable (${esc(err.message)}).</span> `); }
+    try { const res = await geocode(q, { ukFirst: true, limit: 5 }); last = { q, res }; draw(res); } catch (err) { draw([], `<span class="muted small">Map search unavailable (${esc(err.message)}).</span> `); }
   }, 450);
   input.addEventListener('input', () => { picked = false; lookup(); });
   input.addEventListener('focus', () => { if (input.value.trim() && !picked) lookup(); });
+  el.querySelector('.pf-choose')?.addEventListener('click', () => { picked = false; input.focus(); lookup(); });
   input.addEventListener('blur', () => setTimeout(async () => {
     list.hidden = true;
     if (picked) return;
     const q = input.value.trim();
     if (q === (cur?.name || '')) return;
     picked = true;
-    await onPick(q ? await resolveName('place', q) : null);
+    ++token; // ignore a search still on its way
+    const id = q ? await resolveName('place', q) : null;
+    await onPick(id);
+    const pl = S.places.get(id);
+    if (pl && !located(pl) && !isPostal(pl)) await placeIfClear(pl, last.q === q ? last.res : null);
+    if (document.body.contains(el)) redraw(id);
   }, 200));
-  input.addEventListener('keydown', e => { if (e.key === 'Escape') list.hidden = true; });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Escape') list.hidden = true;
+    if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+  });
 }
 
 async function aiLocate(pl) {
@@ -2336,6 +2476,8 @@ async function aiLocate(pl) {
 function viewPlaces(main) {
   const places = [...S.places.values()].sort((a, b) => naturalCompare(a.name, b.name));
   const onMap = places.filter(located);
+  const unusedPl = places.filter(p => !placeInUse(p.id));
+  const removablePl = unusedPl.filter(onlyAPlaceName);
   const todo = places.filter(p => !located(p) && p.accuracy !== 'unmappable' && !isPostal(p));
   const years = [...S.letters.values()].map(l => (l.date || l.dateEarliest || '').slice(0, 4)).filter(Boolean).map(Number);
   const y0 = Math.min(1914, ...years), y1 = Math.max(1946, ...years);
@@ -2353,12 +2495,27 @@ function viewPlaces(main) {
     <div id="m-legend" class="legend"></div>
     ${places.length ? `<table class="table"><thead><tr><th>Place</th><th>Type</th><th class="num">Letters</th><th>On map</th></tr></thead><tbody>
       ${places.map(p => `<tr><td><a href="#/place/${p.id}">${esc(p.name)}</a></td><td>${esc(PLACE_KINDS.find(k => k[0] === (p.kind || ''))?.[1] || '')}</td><td class="num">${lettersForPlace(p.id).length}</td>
-        <td>${located(p) ? (p.accuracy === 'approximate' ? '≈ approximate' : '✓') : isPostal(p) ? '<span class="muted">postal address</span>' : p.accuracy === 'unmappable' ? '<span class="muted">can’t be mapped</span>' : '<span class="muted">not yet</span>'}</td></tr>`).join('')}
-    </tbody></table>` : ''}`;
+        <td>${located(p) ? (p.accuracy === 'approximate' ? '≈ approximate' : p.accuracy === 'country' ? '≈ country or region' : '✓') : isPostal(p) ? '<span class="muted">postal address</span>' : p.accuracy === 'unmappable' ? '<span class="muted">can’t be mapped</span>' : '<span class="muted">not yet</span>'}</td></tr>`).join('')}
+    </tbody></table>` : ''}
+    ${unusedPl.length ? `<section class="panel unused"><h2>In no letters <span class="count">${unusedPl.length}</span> ${infoBtn('unusedPlaces')}</h2>
+      <p class="muted small">These places aren't where a letter was written from or sent to, or mentioned in any letter, usually because a name was mistyped and then corrected (“Fulhan” for “Fulham”), or a letter was deleted.</p>
+      ${removablePl.length ? `<p>${removablePl.length === unusedPl.length ? 'None of them' : `${removablePl.length} of them`} ${removablePl.length === 1 ? 'has' : 'have'} anything but a name recorded. <button class="btn small" id="tidy-places">Remove ${removablePl.length === 1 ? 'this place' : `these ${removablePl.length} places`}</button></p>
+        <p class="muted small">${removablePl.map(p => esc(p.name)).join(', ')}</p>` : ''}
+      ${unusedPl.length > removablePl.length ? `<p class="muted small">Kept because you've added notes or other details to them: ${unusedPl.filter(p => !onlyAPlaceName(p)).map(p => `<a href="#/place/${p.id}">${esc(p.name)}</a>`).join(', ')}. Delete them from their own page if they aren't needed.</p>` : ''}
+    </section>` : ''}`;
+  main.querySelector('#tidy-places')?.addEventListener('click', async () => {
+    if (!await confirmBox(`Remove ${removablePl.length === 1 ? `“${removablePl[0].name}”` : `these ${removablePl.length} places`} from the list? They aren't in any letter and have nothing but a name recorded.`, { ok: 'Remove' })) return;
+    await saveMany(removablePl.map(p => ({ store: 'places', deleteId: p.id })));
+    toast(`${removablePl.length} place${removablePl.length === 1 ? '' : 's'} removed.`, 'success');
+    viewPlaces(main);
+  });
   main.querySelector('#add-place').onclick = async () => {
     const name = await promptBox('Name of the place', '', 'e.g. Aldershot, or HMS Belfast');
     if (!name) return;
-    location.hash = `#/place/${await resolveName('place', name)}`;
+    const id = await resolveName('place', name);
+    const pl = S.places.get(id);
+    if (pl && !pl.byHand) { pl.byHand = true; await save('places', pl); } // added on purpose, so never tidied away
+    location.hash = `#/place/${id}`;
   };
   main.querySelector('#find-all')?.addEventListener('click', () => findAllPlaces(todo));
   let map;
@@ -2418,9 +2575,7 @@ async function findAllPlaces(todo) {
     let res = [];
     try { res = await geocode(pl.name, { ukFirst: true, limit: 5 }); } catch { /* skip */ }
     await new Promise(r => setTimeout(r, 1000)); // be gentle with the free service
-    const name = pl.name.toLowerCase();
-    const named = res.filter(r => r.label.toLowerCase().startsWith(name + ',') || r.label.toLowerCase() === name);
-    const clear = named.length === 1 && named[0].accuracy === 'town' ? named[0] : null;
+    const clear = clearMatch(pl.name, res);
     if (clear) { applyGeo(pl, clear); await save('places', pl); placed++; }
     results.push({ pl, res, auto: clear ? res.indexOf(clear) : -1 });
   }
