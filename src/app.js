@@ -10,7 +10,7 @@ import UTIF from 'utif';
 import { feature as topoFeature } from 'topojson-client';
 import worldTopo from 'world-atlas/countries-50m.json';
 
-const APP_VERSION = '2.3.1';
+const APP_VERSION = '2.3.2';
 const D = window.desktop;
 
 // ---------------------------------------------------------------------------
@@ -688,8 +688,33 @@ function route() {
 // ---------------------------------------------------------------------------
 // Letters list (home)
 // ---------------------------------------------------------------------------
-const listState = { q: '', person: '', place: '', year: '', tag: '', status: '', sort: 'ref' };
+const listState = { q: '', person: '', place: '', year: '', tag: '', status: '', sort: 'ref', folder: '' };
 try { Object.assign(listState, JSON.parse(sessionStorage.getItem('listState') || '{}')); } catch { /* ignore */ }
+
+// ---------- Folders ----------
+// Folders Katy makes to group letters, usually one per serviceman. Each letter is in one folder at
+// most (letter.folderId); the folders themselves ({ id, name }) are kept with the settings, in the
+// catalogue, so they are backed up with everything else. Deleting a folder never deletes letters.
+// listState.folder: '' = the folders, with the letters not yet in one; '_all' = every letter;
+// '_none' = only letters not in a folder; otherwise a folder's id.
+const allFolders = () => (S.settings.folders || []).slice().sort((a, b) => naturalCompare(a.name, b.name));
+const folderById = id => (S.settings.folders || []).find(f => f.id === id) || null;
+const folderOf = l => (l.folderId && folderById(l.folderId)) || null;
+const folderLetters = id => [...S.letters.values()].filter(l => (id === '_none' ? !folderOf(l) : l.folderId === id));
+async function saveFolders(list) { S.settings.folders = list; await saveSettings(); }
+// The serviceman a folder is for: the one writer of all its letters that have a writer.
+function folderWriter(id) {
+  const ws = new Set(folderLetters(id).map(l => l.fromId).filter(Boolean));
+  return ws.size === 1 ? [...ws][0] : null;
+}
+// His letters that aren't in any folder yet (and weren't turned down for this one).
+function folderMissing(id) {
+  const w = folderWriter(id);
+  return w ? [...S.letters.values()].filter(l => l.fromId === w && !folderOf(l) && l.notForFolder !== id) : [];
+}
+const anyFilter = () => !!(listState.q.trim() || listState.person || listState.place || listState.year || listState.tag || listState.status);
+// Letters ticked on the Letters page
+const ticked = new Set();
 
 function whenText(t) {
   if (!t) return 'never';
@@ -750,7 +775,10 @@ function snippet(text, q) {
 
 function filterLetters() {
   const q = listState.q.trim().toLowerCase();
+  const fv = listState.folder, home = !fv && (S.settings.folders || []).length && !anyFilter();
   let out = [...S.letters.values()].filter(l => {
+    if (home && folderOf(l)) return false; // the front page shows folders, and the letters not in one
+    if (fv && fv !== '_all' && (fv === '_none' ? folderOf(l) : l.folderId !== fv)) return false;
     if (listState.person && !(l.fromId === listState.person || (l.toIds || []).includes(listState.person) || (l.peopleIds || []).includes(listState.person))) return false;
     if (listState.place && !(l.placeId === listState.place || l.toPlaceId === listState.place || (l.placeIds || []).includes(listState.place))) return false;
     if (listState.year && !(l.date || '').startsWith(listState.year)) return false;
@@ -770,6 +798,57 @@ function filterLetters() {
     updated: (a, b) => (b.updated || 0) - (a.updated || 0),
   }[listState.sort] || ((a, b) => naturalCompare(a.ref, b.ref));
   return out.sort(by);
+}
+
+// "Put in a folder…" for the ticked letters: a new folder (its name suggested from the writer, when
+// they're all from one man) or one already made. A letter is in one folder at most, so any already
+// in another folder move, and the window says so first.
+function putInFolder(letters, done) {
+  const fs = allFolders();
+  const writers = new Set(letters.map(l => l.fromId).filter(Boolean));
+  const suggest = writers.size === 1 && letters.every(l => l.fromId) ? personName([...writers][0]) : '';
+  const m = modal(`<h2>Put ${letters.length} letter${letters.length === 1 ? '' : 's'} in a folder ${infoBtn('folders')}</h2>
+    ${fs.length ? `<p class="muted small">Choose a folder:</p><div class="pf-choices">${fs.map(f => `<button type="button" class="btn" data-to="${f.id}">📁 ${esc(f.name)} <span class="muted small">${folderLetters(f.id).length}</span></button>`).join('')}</div>
+      <p class="muted small">or make a new one:</p>` : ''}
+    <form id="nf"><label>New folder <input id="nf-name" value="${esc(suggest)}" placeholder="e.g. Albert Hughes" autocomplete="off"></label>
+      <p class="small" id="nf-move"></p>
+      <div class="modal-actions"><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" id="nf-go">Make the folder and put them in</button></div></form>`);
+  const moving = to => letters.filter(l => folderOf(l) && l.folderId !== to);
+  const note = to => {
+    const mv = moving(to);
+    if (!mv.length) return '';
+    const from = [...new Set(mv.map(l => folderOf(l).name))];
+    return `${mv.length === letters.length && mv.length > 1 ? 'All of these are' : mv.length === 1 ? `${esc(mv[0].ref)} is` : `${mv.length} of these are`} in ${from.map(n => `“${esc(n)}”`).join(', ')}, and will move (a letter is in one folder only).`;
+  };
+  m.el.querySelector('#nf-move').innerHTML = note('_new');
+  const finish = async (folder, isNew) => {
+    const mv = moving(folder.id).length;
+    for (const l of letters) { l.folderId = folder.id; delete l.notForFolder; }
+    await saveMany(letters.map(l => ({ store: 'letters', value: l })));
+    m.close();
+    toast(`${letters.length} letter${letters.length === 1 ? '' : 's'} ${isNew ? 'put in the new folder' : 'put in'} “${folder.name}”${mv ? ` (${mv} moved from another folder)` : ''}.`, 'success', 5000);
+    done?.();
+  };
+  m.el.querySelectorAll('[data-to]').forEach(b => {
+    b.onmouseenter = () => { m.el.querySelector('#nf-move').innerHTML = note(b.dataset.to); };
+    b.onclick = async () => {
+      const f = folderById(b.dataset.to);
+      const mv = moving(f.id);
+      if (mv.length && !await confirmBox(`${mv.length === 1 ? `${mv[0].ref} is` : `${mv.length} of these letters are`} already in another folder. Move ${mv.length === 1 ? 'it' : 'them'} to “${f.name}”?`, { ok: 'Move' })) return;
+      finish(f, false);
+    };
+  });
+  m.el.querySelector('#nf').onsubmit = async e => {
+    e.preventDefault();
+    const name = m.el.querySelector('#nf-name').value.trim();
+    if (!name) { m.el.querySelector('#nf-name').focus(); return; }
+    const same = allFolders().find(f => f.name.toLowerCase() === name.toLowerCase());
+    if (same) return finish(same, false);
+    const f = { id: uid('fd_'), name, created: Date.now() };
+    await saveFolders([...(S.settings.folders || []), f]);
+    finish(f, true);
+  };
+  setTimeout(() => { const i = m.el.querySelector('#nf-name'); i.focus(); i.select(); }, 50);
 }
 
 function viewLetters(main) {
@@ -797,7 +876,9 @@ function viewLetters(main) {
       <select id="f-sort" aria-label="Sort">${opt('ref', 'Sort by number', listState.sort)}${opt('date', 'Sort by date', listState.sort)}${opt('updated', 'Recently changed', listState.sort)}</select>
       <button class="btn link" id="f-clear">Clear</button>
     </div>
-    <div id="results"></div>` : `
+    <div id="folders"></div>
+    <div id="results"></div>
+    <div id="tickbar" class="tickbar no-print" hidden></div>` : `
     <div class="empty">
       <h2>Welcome</h2>
       <p>This is where your letters will live. To get started:</p>
@@ -813,26 +894,120 @@ function viewLetters(main) {
   main.querySelector('#batch-ai')?.addEventListener('click', () => openBatchAi(filterLetters()));
   if (!S.letters.size) return;
 
-  const results = main.querySelector('#results');
+  const results = main.querySelector('#results'), foldersEl = main.querySelector('#folders'), bar = main.querySelector('#tickbar');
+  if (listState.folder && !['_all', '_none'].includes(listState.folder) && !folderById(listState.folder)) listState.folder = '';
+  const card = l => {
+    const ps = pagesOf(l), pr = letterProgress(l);
+    const first = ps[0], f = folderOf(l);
+    return `<div class="card-wrap${ticked.has(l.id) ? ' is-ticked' : ''}"><label class="tick" title="Tick to put in a folder"><input type="checkbox" data-tick="${l.id}" ${ticked.has(l.id) ? 'checked' : ''} aria-label="Tick ${esc(l.ref)}"></label>
+      <a class="card" href="#/letter/${l.id}">
+      <div class="thumb">${first ? `<img src="${imageUrl(first, 'thumb')}" alt="" loading="lazy" style="transform:rotate(${first.rotation || 0}deg)">` : '<span class="muted">No scan</span>'}</div>
+      <div class="card-body">
+        <div class="card-top"><span class="ref">${esc(l.ref)}</span>${statusBadge(pr.key, pr.total ? `${pr.checked}/${pr.total} checked` : 'No pages')}</div>
+        <h3>${esc(letterTitle(l))}</h3>
+        <p class="meta">${[formatDate(l.date, l.dateApprox), placeName(l.placeId)].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No date or place yet</span>'}</p>
+        ${f && listState.folder !== f.id ? `<p class="in-folder">📁 ${esc(f.name)}</p>` : ''}
+        ${snippet(letterText(l), listState.q.trim()) || (l.summary ? `<p class="summary">${esc(l.summary.slice(0, 160))}${l.summary.length > 160 ? '…' : ''}</p>` : '')}
+      </div></a></div>`;
+  };
+  const tile = (key, name, letters, extra = '') => {
+    const pr = letters.map(letterProgress);
+    const checked = pr.filter(p => p.key === 'checked').length;
+    return `<button type="button" class="folder-tile${listState.folder === key ? ' on' : ''}" data-folder="${esc(key)}">
+      <span class="ft-name">${key === '_all' ? '🗂' : key === '_none' ? '📄' : '📁'} ${esc(name)}</span>
+      <span class="ft-n">${letters.length} letter${letters.length === 1 ? '' : 's'}${letters.length && key !== '_none' ? ` · ${checked} checked` : ''}</span>${extra}</button>`;
+  };
+  const drawFolders = () => {
+    const fs = allFolders();
+    if (!fs.length) { foldersEl.innerHTML = ''; return; }
+    const inside = folderById(listState.folder);
+    const missing = inside ? folderMissing(inside.id) : [];
+    const w = inside && folderWriter(inside.id);
+    foldersEl.innerHTML = `<div class="folder-tiles">
+        ${fs.map(f => { const n = folderMissing(f.id).length; return tile(f.id, f.name, folderLetters(f.id), n ? `<span class="ft-new">${n} more of his not in it</span>` : ''); }).join('')}
+        ${tile('_none', 'Not in any folder', folderLetters('_none'))}
+        ${tile('_all', 'All letters', [...S.letters.values()])}
+      </div>
+      ${inside ? `<div class="folder-head"><button type="button" class="btn link" data-folder="">‹ All folders</button>
+        <h2>📁 ${esc(inside.name)}</h2>
+        <button type="button" class="btn small" id="fd-rename">Rename</button>
+        <button type="button" class="btn small danger-outline" id="fd-delete">Delete folder</button> ${infoBtn('folders')}</div>
+        ${missing.length ? `<div class="banner info folder-nudge"><span>${missing.length === 1 ? `1 more letter from <strong>${esc(personName(w))}</strong> isn't in this folder` : `${missing.length} more letters from <strong>${esc(personName(w))}</strong> aren't in this folder`} (${missing.map(l => esc(l.ref)).join(', ')}).</span>
+          <span><button type="button" class="btn primary small" id="fd-addmissing">Add ${missing.length === 1 ? 'it' : 'them'}</button>
+          <button type="button" class="btn link small" id="fd-notthese">${missing.length === 1 ? 'Not this one' : 'Not these'}</button></span></div>` : ''}`
+      : !listState.folder && !anyFilter() ? `<p class="muted small">Open a folder to see its letters. Below are the letters not in a folder yet.</p>` : ''}`;
+    foldersEl.querySelectorAll('[data-folder]').forEach(b => b.onclick = () => { listState.folder = b.dataset.folder; ticked.clear(); drawFolders(); draw(); });
+    foldersEl.querySelector('#fd-rename')?.addEventListener('click', async () => {
+      const name = (await promptBox('Rename the folder', inside.name, 'e.g. Albert Hughes'))?.trim();
+      if (!name || name === inside.name) return;
+      if (allFolders().some(f => f.id !== inside.id && f.name.toLowerCase() === name.toLowerCase())) { toast(`There is already a folder called “${name}”.`, 'error'); return; }
+      await saveFolders((S.settings.folders || []).map(f => (f.id === inside.id ? { ...f, name } : f)));
+      drawFolders(); draw();
+    });
+    foldersEl.querySelector('#fd-delete')?.addEventListener('click', async () => {
+      const ls = folderLetters(inside.id);
+      if (!await confirmBox(`Delete the folder “${inside.name}”? ${ls.length ? `Its ${ls.length} letter${ls.length === 1 ? '' : 's'} won't be deleted: ${ls.length === 1 ? 'it goes' : 'they go'} back to “Not in any folder”.` : 'It is empty.'}`, { ok: 'Delete folder', danger: true })) return;
+      for (const l of ls) delete l.folderId;
+      if (ls.length) await saveMany(ls.map(l => ({ store: 'letters', value: l })));
+      await saveFolders((S.settings.folders || []).filter(f => f.id !== inside.id));
+      toast(`Folder “${inside.name}” deleted. Its letters are kept.`, 'success');
+      listState.folder = ''; drawFolders(); draw();
+    });
+    foldersEl.querySelector('#fd-addmissing')?.addEventListener('click', async () => {
+      for (const l of missing) l.folderId = inside.id;
+      await saveMany(missing.map(l => ({ store: 'letters', value: l })));
+      toast(`${missing.length} letter${missing.length === 1 ? '' : 's'} added to “${inside.name}”.`, 'success');
+      drawFolders(); draw();
+    });
+    foldersEl.querySelector('#fd-notthese')?.addEventListener('click', async () => {
+      for (const l of missing) l.notForFolder = inside.id;
+      await saveMany(missing.map(l => ({ store: 'letters', value: l })));
+      drawFolders();
+    });
+  };
+  const drawBar = () => {
+    const ids = [...ticked].filter(id => S.letters.has(id));
+    bar.hidden = !ids.length;
+    if (!ids.length) { bar.innerHTML = ''; return; }
+    const inFolder = ids.filter(id => folderOf(S.letters.get(id))).length;
+    bar.innerHTML = `<strong>${ids.length} letter${ids.length === 1 ? '' : 's'} ticked</strong>
+      <button type="button" class="btn primary" id="tb-folder">Put in a folder…</button>
+      ${inFolder ? `<button type="button" class="btn" id="tb-out">Take out of ${inFolder === 1 && ids.length === 1 ? 'its' : 'their'} folder</button>` : ''}
+      <button type="button" class="btn link" id="tb-clear">Clear ticks</button>`;
+    bar.querySelector('#tb-clear').onclick = () => { ticked.clear(); draw(); };
+    bar.querySelector('#tb-folder').onclick = () => putInFolder(ids.map(id => S.letters.get(id)), () => { ticked.clear(); drawFolders(); draw(); });
+    bar.querySelector('#tb-out')?.addEventListener('click', async () => {
+      const ls = ids.map(id => S.letters.get(id)).filter(folderOf);
+      for (const l of ls) delete l.folderId;
+      await saveMany(ls.map(l => ({ store: 'letters', value: l })));
+      toast(`${ls.length} letter${ls.length === 1 ? '' : 's'} taken out of ${ls.length === 1 ? 'its folder' : 'their folders'}. ${ls.length === 1 ? 'It is' : 'They are'} under “Not in any folder”.`, 'success');
+      ticked.clear(); drawFolders(); draw();
+    });
+  };
   const draw = () => {
     sessionStorage.setItem('listState', JSON.stringify(listState));
     const list = filterLetters();
-    if (!list.length) { results.innerHTML = '<p class="muted">No letters match. Try clearing the filters.</p>'; return; }
-    results.innerHTML = `<p class="muted small">${list.length === S.letters.size ? `${list.length} letters` : `Showing ${list.length} of ${S.letters.size} letters`}</p>
-      <div class="cards">${list.map(l => {
-        const ps = pagesOf(l), pr = letterProgress(l);
-        const first = ps[0];
-        return `<a class="card" href="#/letter/${l.id}">
-          <div class="thumb">${first ? `<img src="${imageUrl(first, 'thumb')}" alt="" loading="lazy" style="transform:rotate(${first.rotation || 0}deg)">` : '<span class="muted">No scan</span>'}</div>
-          <div class="card-body">
-            <div class="card-top"><span class="ref">${esc(l.ref)}</span>${statusBadge(pr.key, pr.total ? `${pr.checked}/${pr.total} checked` : 'No pages')}</div>
-            <h3>${esc(letterTitle(l))}</h3>
-            <p class="meta">${[formatDate(l.date, l.dateApprox), placeName(l.placeId)].filter(Boolean).map(esc).join(' · ') || '<span class="muted">No date or place yet</span>'}</p>
-            ${snippet(letterText(l), listState.q.trim()) || (l.summary ? `<p class="summary">${esc(l.summary.slice(0, 160))}${l.summary.length > 160 ? '…' : ''}</p>` : '')}
-          </div></a>`;
-      }).join('')}</div>`;
+    for (const id of [...ticked]) if (!list.some(l => l.id === id)) ticked.delete(id);
+    drawBar();
+    const home = !listState.folder && allFolders().length && !anyFilter();
+    if (!list.length) {
+      results.innerHTML = home ? '' : `<p class="muted">${listState.folder && !anyFilter() ? 'No letters here yet. Tick letters elsewhere and choose <strong>Put in a folder…</strong>.' : 'No letters match. Try clearing the filters.'}</p>`;
+      return;
+    }
+    const all = list.length && list.every(l => ticked.has(l.id));
+    results.innerHTML = `<div class="list-head"><label class="tick-all"><input type="checkbox" id="tick-all" ${all ? 'checked' : ''}> Tick all ${list.length} shown</label>
+      <span class="muted small">${home ? `${list.length} letter${list.length === 1 ? '' : 's'} not in a folder` : list.length === S.letters.size ? `${list.length} letters` : `Showing ${list.length} of ${S.letters.size} letters`}${anyFilter() && !listState.folder && allFolders().length ? ', from every folder' : ''}</span></div>
+      <div class="cards">${list.map(card).join('')}</div>`;
+    results.querySelector('#tick-all').onchange = e => { for (const l of list) e.target.checked ? ticked.add(l.id) : ticked.delete(l.id); draw(); };
+    results.querySelectorAll('[data-tick]').forEach(cb => cb.onchange = () => {
+      cb.checked ? ticked.add(cb.dataset.tick) : ticked.delete(cb.dataset.tick);
+      cb.closest('.card-wrap').classList.toggle('is-ticked', cb.checked);
+      results.querySelector('#tick-all').checked = list.every(l => ticked.has(l.id));
+      drawBar();
+    });
   };
-  const bind = (id, key, ev = 'change') => main.querySelector(id).addEventListener(ev, e => { listState[key] = e.target.value; draw(); });
+  drawFolders();
+  const bind = (id, key, ev = 'change') => main.querySelector(id).addEventListener(ev, e => { listState[key] = e.target.value; drawFolders(); draw(); });
   bind('#f-q', 'q', 'input');
   bind('#f-person', 'person'); bind('#f-place', 'place'); bind('#f-year', 'year'); bind('#f-tag', 'tag'); bind('#f-status', 'status'); bind('#f-sort', 'sort');
   main.querySelector('#f-clear').onclick = () => { Object.assign(listState, { q: '', person: '', place: '', year: '', tag: '', status: '' }); viewLetters(main); };
@@ -1649,6 +1824,7 @@ function drawDetails(body, l, onTitle) {
         <label>Type ${infoBtn('type')}<select id="d-type">${LETTER_TYPES.map(t => `<option ${t === type ? 'selected' : ''}>${t}</option>`).join('')}${LETTER_TYPES.includes(type) ? '' : `<option selected>${esc(type)}</option>`}</select></label>
       </div>
       ${txt('d-title', `Short title <span class="muted">(optional, e.g. “First letter from camp”)</span> ${infoBtn('title')}`, 'title')}
+      ${allFolders().length ? `<label>Folder ${infoBtn('folders')}<select id="d-folder"><option value="">Not in a folder</option>${allFolders().map(f => `<option value="${f.id}" ${l.folderId === f.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}</select></label>` : ''}
       ${typeFields(l)}
 
       <h3 class="d-sec">When</h3>
@@ -1736,6 +1912,11 @@ function drawDetails(body, l, onTitle) {
     l.fspcKept = [...body.querySelectorAll('[data-fspc]')].filter(x => x.checked).map(x => Number(x.dataset.fspc));
     persist();
   }));
+  body.querySelector('#d-folder')?.addEventListener('change', async e => {
+    if (e.target.value) { l.folderId = e.target.value; delete l.notForFolder; } else delete l.folderId;
+    persist.flush(); await save('letters', l);
+    toast(e.target.value ? `${l.ref} is now in “${folderById(e.target.value)?.name}”.` : `${l.ref} is no longer in a folder.`, 'success', 3000);
+  });
   body.querySelector('#d-type').onchange = e => { l.type = e.target.value; persist.flush(); save('letters', l).then(() => drawDetails(body, l, onTitle)); };
   body.querySelector('#d-replies').onclick = () => { persist.flush(); pickReply(l, id => { l.repliesTo = id; save('letters', l).then(() => drawDetails(body, l, onTitle)); }); };
   body.querySelector('#d-replies-clear')?.addEventListener('click', () => { l.repliesTo = null; persist.flush(); save('letters', l).then(() => drawDetails(body, l, onTitle)); });
@@ -2798,12 +2979,12 @@ const shareable = () => sortedLetters().filter(l => !l.private);
 let exportNotes = false;
 
 function lettersCsv() {
-  const head = ['Reference', 'Title', 'Type', 'Date written', 'Date (sortable)', 'Earliest date', 'Latest date', 'Date evidence', 'Postmark', 'FPO/APO', 'From', 'To', 'Written from', 'Sent to',
+  const head = ['Reference', 'Folder', 'Title', 'Type', 'Date written', 'Date (sortable)', 'Earliest date', 'Latest date', 'Date evidence', 'Postmark', 'FPO/APO', 'From', 'To', 'Written from', 'Sent to',
     "Sender's address as written", "Recipient's address as written", "Writer's letter number", 'Replies to', 'Summary', 'People mentioned', 'Places mentioned', 'Tags',
     'Censor stamp', 'Censor number', "Censor's signature", 'Passages censored', 'Where the original is kept', 'Where it came from', 'Condition', 'Enclosures', 'Copyright holder', 'Permission', ...(exportNotes ? ['Notes'] : []), 'Pages', 'Pages checked', 'Transcription'];
   const rows = shareable().map(l => {
     const pr = letterProgress(l);
-    return [l.ref, l.title, l.type, l.dateText || formatDate(l.date, l.dateApprox), l.date, l.dateEarliestText, l.dateLatestText, l.dateEvidence, l.postmark, l.fpo,
+    return [l.ref, folderOf(l)?.name || '', l.title, l.type, l.dateText || formatDate(l.date, l.dateApprox), l.date, l.dateEarliestText, l.dateLatestText, l.dateEvidence, l.postmark, l.fpo,
       personName(l.fromId), (l.toIds || []).map(personName).join('; '), placeName(l.placeId), placeName(l.toPlaceId), shareFromAddress(l), shareToAddress(l), l.letterNumber,
       S.letters.get(l.repliesTo)?.ref || l.repliesToNote, l.summary, (l.peopleIds || []).map(personName).join('; '), (l.placeIds || []).map(placeName).join('; '),
       (l.tags || []).join('; '), l.censor, l.censorNumber, l.censorSignature, l.censoredPassages ? 'yes' : '', l.physicalLocation, l.provenance, l.condition, l.enclosures, l.rightsHolder, l.permission, ...(exportNotes ? [l.notes] : []),

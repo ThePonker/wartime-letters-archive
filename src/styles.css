@@ -437,3 +437,26 @@ p.warn { color: var(--warn); }
 .town-offer strong { color: var(--ink, #222); }
 /* The "choose where" button sits under the box, where it can be clicked, rather than over the text */
 .pf-state:has(.warn-btn) { position: static; display: block; margin-top: .3rem; pointer-events: auto; }
+
+/* ---------- Folders on the Letters page ---------- */
+.folder-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: .6rem; margin: .8rem 0; }
+.folder-tile { display: flex; flex-direction: column; align-items: flex-start; gap: .15rem; text-align: left; padding: .7rem .85rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: inherit; cursor: pointer; font: inherit; }
+.folder-tile:hover { border-color: var(--accent-2); box-shadow: 0 3px 10px rgba(90,50,10,.1); }
+.folder-tile.on { border-color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent); }
+.folder-tile .ft-name { font-weight: 600; font-size: 1rem; }
+.folder-tile .ft-n { font-size: .82rem; color: var(--ink-2); }
+.folder-tile .ft-new { font-size: .78rem; color: #7a4b00; background: #fff4e0; border-radius: 6px; padding: 0 .35rem; }
+.folder-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin: .6rem 0 .4rem; }
+.folder-head h2 { margin: 0 .4rem 0 0; font-size: 1.25rem; }
+.folder-nudge { display: flex; justify-content: space-between; align-items: center; gap: .8rem; flex-wrap: wrap; }
+.list-head { display: flex; align-items: center; gap: 1rem; margin: .3rem 0 .6rem; }
+.tick-all { display: inline-flex; align-items: center; gap: .35rem; font-size: .9rem; cursor: pointer; }
+.card-wrap { position: relative; display: flex; }
+.card-wrap > .card { flex: 1; }
+.card-wrap .tick { position: absolute; top: .45rem; left: .45rem; z-index: 2; background: rgba(255,253,248,.92); border: 1px solid var(--line); border-radius: 6px; padding: .2rem .3rem; line-height: 1; cursor: pointer; }
+.card-wrap .tick input { width: 1.05rem; height: 1.05rem; margin: 0; cursor: pointer; }
+.card-wrap.is-ticked > .card { border-color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent); }
+.card .in-folder { margin: .25rem 0 0; font-size: .8rem; color: var(--ink-2); }
+.tickbar { position: sticky; bottom: .8rem; z-index: 40; display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; margin: 1rem auto 0; width: fit-content; max-width: 100%; padding: .6rem .9rem; background: #3a2a1e; color: #fff; border-radius: 12px; box-shadow: 0 6px 24px rgba(0,0,0,.25); }
+.tickbar .btn.link { color: #f3dcb8; }
+.pf-choices { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .6rem; }

@@ -490,6 +490,87 @@ check(toastBox && toastBox.x > 600, 'messages appear at the bottom right, away f
   check(after.length === before && after.find(l => l.id === src.id).pageIds.length === src.pageIds.length, 'the scan is back in its letter and the empty letter is gone');
 }
 
+// ================= Folders on the Letters page =================
+{
+  const lettersNow = () => page.evaluate(() => window.desktop['db:getAll']('letters'));
+  const ls0 = await lettersNow();
+  const albert = ls0.find(l => l.fromId)?.fromId;
+  const his = ls0.filter(l => l.fromId === albert);
+  await go('#/letters');
+  await page.click('#f-clear'); await page.waitForTimeout(300);
+  check(await page.locator('.card-wrap .tick input').count() === ls0.length && await page.locator('#tickbar:not([hidden])').count() === 0, 'every letter has a tick box, and no bar until something is ticked');
+  await page.selectOption('#f-person', albert); await page.waitForTimeout(300);
+  await page.check('#tick-all');
+  await page.waitForSelector('#tickbar:not([hidden])');
+  check((await page.textContent('#tickbar')).includes(`${(await page.locator('.card').count())} letter`), '“Tick all shown” ticks every letter in the list, and the bar says how many');
+  await page.click('#tb-folder');
+  await page.waitForSelector('#nf-name');
+  const hisName = await page.evaluate(id => window.desktop['db:getAll']('people').then(ps => ps.find(p => p.id === id).name), albert);
+  const ticked1 = await page.locator('.card-wrap .tick input:checked').count();
+  check(ticked1 === (await page.locator('.card').count()), 'tick all ticked every card shown');
+  const allHis = (await page.evaluate(() => [...document.querySelectorAll('.card-wrap .tick input:checked')].length));
+  const sugg = await page.inputValue('#nf-name');
+  await page.click('#nf-go');
+  await page.waitForSelector('.folder-tile');
+  let ls = await lettersNow();
+  const inFolder = ls.filter(l => l.folderId);
+  check(inFolder.length === allHis && inFolder.every(l => l.folderId === inFolder[0].folderId), 'Put in a folder… makes the folder and puts the ticked letters in it');
+  await page.screenshot({ path: SHOTS + '/16-folders.png' });
+  // The new-folder name is suggested from the writer only when every ticked letter is his
+  const mentionsOnly = ls.filter(l => l.fromId !== albert && ((l.toIds || []).includes(albert) || (l.peopleIds || []).includes(albert))).length;
+  check(mentionsOnly ? sugg === '' : sugg === hisName, 'the new folder’s name is suggested from the serviceman when all the ticked letters are his');
+  const fid = inFolder[0].folderId;
+  // The front page: folders, and the letters not in one
+  await page.click('#f-clear'); await page.waitForTimeout(300);
+  const loose = ls.filter(l => !l.folderId).length;
+  check(await page.locator('.card').count() === loose && await page.locator('.folder-tile').count() === 3, 'the Letters page shows the folder tiles and only the letters not in a folder');
+  // Open the folder: only its letters; previous/next stay inside it
+  await page.click(`.folder-tile[data-folder="${fid}"]`); await page.waitForTimeout(300);
+  check(await page.locator('.card').count() === inFolder.length && (await page.textContent('.folder-head')).includes('📁'), 'opening a folder shows only its letters');
+  if (inFolder.length > 1 && inFolder.length < ls0.length) {
+    await page.click('.card >> nth=0'); await page.waitForSelector('.letter-head');
+    check((await page.textContent('.head-actions')).includes(`1 of ${inFolder.length} in your list`), 'previous/next step through the folder’s letters only');
+    await go('#/letters'); await page.waitForTimeout(300);
+  }
+  // Taking a letter out, then the nudge to put it back
+  await page.locator('.card-wrap .tick input').first().check();
+  await page.click('#tb-out'); await page.waitForTimeout(600);
+  ls = await lettersNow();
+  check(ls.filter(l => l.folderId === fid).length === inFolder.length - 1, '“Take out of its folder” takes it out (the letter is kept)');
+  const isHis = ls.filter(l => l.folderId === fid).every(l => l.fromId === albert) && ls.filter(l => l.folderId === fid).length > 0;
+  if (isHis) {
+    await page.waitForSelector('.folder-nudge', { timeout: 3000 }).catch(() => {});
+    check((await page.textContent('.folder-nudge').catch(() => '')).includes('1 more letter from'), 'a folder of one man’s letters offers his letter that isn’t in it');
+    await page.click('#fd-addmissing'); await page.waitForTimeout(600);
+    check((await lettersNow()).filter(l => l.folderId === fid).length === inFolder.length, '“Add it” puts it in the folder');
+  }
+  // One folder only: putting a letter in another folder moves it
+  await page.locator('.card-wrap .tick input').first().check();
+  await page.click('#tb-folder'); await page.waitForSelector('#nf-name');
+  await page.fill('#nf-name', 'Second folder');
+  check((await page.textContent('#nf-move')).includes('will move'), 'the window says a letter already in a folder will move');
+  await page.click('#nf-go'); await page.waitForTimeout(700);
+  ls = await lettersNow();
+  check(ls.filter(l => l.folderId === fid).length === inFolder.length - 1 && ls.filter(l => l.folderId && l.folderId !== fid).length === 1, 'a letter is in one folder at most: it moved to the new one');
+  // Deleting a folder keeps its letters
+  const sid = ls.find(l => l.folderId && l.folderId !== fid).folderId;
+  await page.click(`.folder-tile[data-folder="${sid}"]`); await page.waitForTimeout(300);
+  await page.click('#fd-delete'); await page.click('[data-yes]'); await page.waitForTimeout(700);
+  ls = await lettersNow();
+  check(ls.length === ls0.length && !ls.some(l => l.folderId === sid) && await page.locator('.folder-tile').count() === 3, 'deleting a folder keeps its letters (back to “Not in any folder”)');
+  // A letter's own Details page can change its folder
+  await page.click(`.folder-tile[data-folder="_none"]`); await page.waitForTimeout(300);
+  await page.click('.card >> nth=0'); await page.click('[data-tab=details]');
+  await page.waitForSelector('#d-folder');
+  await page.selectOption('#d-folder', fid); await page.waitForTimeout(600);
+  check((await lettersNow()).filter(l => l.folderId === fid).length === inFolder.length, 'a letter’s Details can put it in a folder');
+  // Tidy up so the rest of the checks see every letter
+  await go('#/letters'); await page.click(`.folder-tile[data-folder="${fid}"]`); await page.waitForTimeout(300);
+  await page.click('#fd-delete'); await page.click('[data-yes]'); await page.waitForTimeout(700);
+  check(!(await lettersNow()).some(l => l.folderId), 'with every folder deleted, all letters are back on the Letters page');
+  await page.click('#f-clear'); await page.waitForTimeout(300);
+}
+
 // ================= Places and map =================
 await go('#/places');
 await page.waitForSelector('main[data-journeys]', { state: 'attached' });
